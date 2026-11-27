@@ -83,6 +83,8 @@ function buildHarness() {
     inputEl: { value: "draft", style: { height: "20px" } },
     recheckSendBtn: { hidden: true, disabled: false, textContent: "" },
     sessionLoadRequestId: 0,
+    sessionHistoryRequestGeneration: 0,
+    sessionHistoryRequestBySession: Object.create(null),
     sessions: [{ id: 7 }, { id: 8 }],
     lastStatus: null,
     rendered: null,
@@ -95,13 +97,15 @@ function buildHarness() {
     messages: [],
     deferredResolve: null,
     deferredResolves: [],
+    deferredRejects: [],
     async fetchMessages() {
       context.fetchCount += 1;
       if (context.fetchMode === "throw") throw new Error("network down");
       if (context.fetchMode === "defer") {
-        return new Promise(function (resolve) {
+        return new Promise(function (resolve, reject) {
           context.deferredResolve = resolve;
           context.deferredResolves.push(resolve);
+          context.deferredRejects.push(reject);
         });
       }
       return context.messages;
@@ -131,9 +135,11 @@ function buildHarness() {
   vm.createContext(context);
   const names = [
     "handleSendFailure", "handleUncertainSendOutcome", "inspectUncertainSend",
-    "syncUncertainSendRecoveryControl", "invalidateUncertainSendRead",
+    "syncUncertainSendRecoveryControl", "beginSessionHistoryRequest",
+    "isLatestSessionHistoryRequest", "invalidateUncertainSendRead",
     "clearUncertainSendRecovery", "reconcileUncertainSendHistoryFailure",
-    "isSupersededSessionHistory", "inspectUncertainSendHistory",
+    "isSupersededSessionHistory", "advancesSessionHistory",
+    "restoreUncertainSendAfterStaleHistory", "inspectUncertainSendHistory",
     "clearInitialUncertainSendDraft", "updateUncertainSendHistory",
     "applyUncertainSendOutcome", "runUncertainSendRecovery",
     "recheckUncertainSend", "loadMessages", "removeSessionLocally",
@@ -145,6 +151,8 @@ function buildHarness() {
 function reset(harness, options) {
   const opts = options || {};
   harness.currentSessionId = opts.currentSessionId || 7;
+  harness.sessionHistoryRequestGeneration = 0;
+  harness.sessionHistoryRequestBySession = Object.create(null);
   harness.sessionLastMessageId = {};
   harness.sessionLastMessageBoundaryKnown = {};
   harness.sessionLastMessageId[7] = opts.boundary === undefined ? 5 : opts.boundary;
@@ -166,6 +174,7 @@ function reset(harness, options) {
   harness.compatibilityRefreshes = [];
   harness.deferredResolve = null;
   harness.deferredResolves = [];
+  harness.deferredRejects = [];
 }
 
 function failUncertain(h, status) {
@@ -590,6 +599,102 @@ describe("real send-failure recovery handlers", function () {
     assert.equal(h.sessionLastMessageBoundaryKnown[7], true);
     assert.equal(h.lastStatus, null);
     assert.equal(h.recheckSendBtn.hidden, true);
+    assert.equal(h.postCount, 0);
+  });
+
+  it("an older rejected history request cannot undo a newer recheck", async function () {
+    reset(h, { inputValue: "hello", messages: [
+      { id: 6, role: "user", content: "hello" },
+    ] });
+    await failUncertain(h, 500);
+    const recoveryId = h.uncertainSendRecoveryBySession[7].id;
+    h.inputEl.value = "session seven draft";
+    h.inputEditGeneration += 1;
+    h.fetchMode = "defer";
+
+    const oldHistoryLoad = h.loadMessages(7);
+    const recheck = h.recheckUncertainSend(7, recoveryId);
+    const recovered = [
+      { id: 6, role: "user", content: "hello" },
+      { id: 7, role: "assistant", content: "late answer" },
+    ];
+    h.deferredResolves[1](recovered);
+    await recheck;
+    h.deferredRejects[0](new Error("stale history failure"));
+    await oldHistoryLoad;
+
+    assert.equal(h.rendered, recovered);
+    assert.equal(h.sessionLastMessageId[7], 7);
+    assert.equal(h.sessionLastMessageBoundaryKnown[7], true);
+    assert.equal(h.lastStatus, null);
+    assert.equal(h.inputEl.value, "session seven draft");
+    assert.equal(h.recheckSendBtn.hidden, true);
+    assert.equal(h.postCount, 0);
+  });
+
+  it("an older invalid history response cannot undo a newer recheck", async function () {
+    reset(h, { inputValue: "hello", messages: [
+      { id: 6, role: "user", content: "hello" },
+    ] });
+    await failUncertain(h, 500);
+    const recoveryId = h.uncertainSendRecoveryBySession[7].id;
+    h.inputEl.value = "session seven draft";
+    h.inputEditGeneration += 1;
+    h.fetchMode = "defer";
+
+    const oldHistoryLoad = h.loadMessages(7);
+    const recheck = h.recheckUncertainSend(7, recoveryId);
+    const recovered = [
+      { id: 6, role: "user", content: "hello" },
+      { id: 7, role: "assistant", content: "late answer" },
+    ];
+    h.deferredResolves[1](recovered);
+    await recheck;
+    h.deferredResolves[0](null);
+    await oldHistoryLoad;
+
+    assert.equal(h.rendered, recovered);
+    assert.equal(h.sessionLastMessageId[7], 7);
+    assert.equal(h.sessionLastMessageBoundaryKnown[7], true);
+    assert.equal(h.lastStatus, null);
+    assert.equal(h.inputEl.value, "session seven draft");
+    assert.equal(h.recheckSendBtn.hidden, true);
+    assert.equal(h.postCount, 0);
+  });
+
+  it("a newer stale history snapshot restores pending instead of Loading", async function () {
+    reset(h, { inputValue: "hello", messages: [
+      { id: 6, role: "user", content: "hello" },
+    ] });
+    await failUncertain(h, 500);
+    const recoveryId = h.uncertainSendRecoveryBySession[7].id;
+    h.sessionLastMessageId[7] = 9;
+    h.sessionLastMessageBoundaryKnown[7] = true;
+    h.inputEl.value = "session seven draft";
+    h.inputEditGeneration += 1;
+    h.fetchMode = "defer";
+
+    const oldRecheck = h.recheckUncertainSend(7, recoveryId);
+    const newerHistoryLoad = h.loadMessages(7);
+    h.deferredResolves[1]([{ id: 6, role: "user", content: "hello" }]);
+    await newerHistoryLoad;
+
+    assert.equal(h.lastStatus.text, "消息已保存，回复状态尚未确定");
+    assert.equal(h.recheckSendBtn.hidden, false);
+    assert.equal(h.recheckSendBtn.disabled, false);
+    assert.equal(h.uncertainSendRecoveryBySession[7].phase, "pending");
+    assert.equal(h.sessionLastMessageId[7], 9);
+    assert.equal(h.sessionLastMessageBoundaryKnown[7], true);
+    assert.equal(h.inputEl.value, "session seven draft");
+
+    h.deferredResolves[0]([
+      { id: 6, role: "user", content: "hello" },
+      { id: 7, role: "assistant", content: "invalidated answer" },
+    ]);
+    await oldRecheck;
+    assert.equal(h.lastStatus.text, "消息已保存，回复状态尚未确定");
+    assert.equal(h.sessionLastMessageId[7], 9);
+    assert.equal(h.inputEl.value, "session seven draft");
     assert.equal(h.postCount, 0);
   });
 

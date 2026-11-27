@@ -155,6 +155,8 @@
   let isRenameSaving = false;   // saving in progress (prevent double-submit)
   let isInitializing = true;    // block user actions during page init
   let sessionLoadRequestId = 0;  // race-condition guard for message loads
+  let sessionHistoryRequestGeneration = 0;
+  const sessionHistoryRequestBySession = Object.create(null);
   let sessionLastMessageId = {}; // sessionId -> int (last known message id)
   let sessionLastMessageBoundaryKnown = {}; // sessionId -> bool
   let inputEditGeneration = 0;   // detects edit-then-retype of the same text
@@ -2324,6 +2326,7 @@
     clearReviewSessionState(sessionId);
     clearUncertainSendRecovery(sessionId);
     sessions = sessions.filter(function (s) { return s.id !== sessionId; });
+    delete sessionHistoryRequestBySession[sessionId];
     delete sessionLastMessageId[sessionId];
     delete sessionLastMessageBoundaryKnown[sessionId];
     delete sessionSendBlocks[sessionId];
@@ -2370,6 +2373,7 @@
   async function loadMessages(sessionId) {
     sessionLoadRequestId++;
     const requestId = sessionLoadRequestId;
+    const historyRequestId = beginSessionHistoryRequest(sessionId);
     // This history read supersedes older recovery reads, but its result
     // decides whether the pending recovery itself should be cleared.
     invalidateUncertainSendRead(sessionId);
@@ -2381,17 +2385,17 @@
     try {
       data = await fetchMessages(sessionId);
     } catch (err) {
+      // A superseded failure is not evidence about the current session.
+      if (requestId !== sessionLoadRequestId ||
+          !isLatestSessionHistoryRequest(sessionId, historyRequestId)) return;
       sessionLastMessageBoundaryKnown[sessionId] = false;
       // On 404 the session no longer exists — remove it locally
       if (err instanceof ApiError && err.status === 404) {
-        if (requestId === sessionLoadRequestId) {
-          removeSessionLocally(sessionId);
-        }
+        removeSessionLocally(sessionId);
         return;
       }
       // Other errors — show if still current
-      if (requestId === sessionLoadRequestId &&
-          currentSessionId === sessionId) {
+      if (currentSessionId === sessionId) {
         reconcileUncertainSendHistoryFailure(sessionId);
         renderEmptyChat();
         showStatus(err.message, true);
@@ -2404,8 +2408,9 @@
     if (currentSessionId !== sessionId) return;
 
     // A malformed list must never reach renderMessages or touch
-    // sessionLastMessageId.
+    // sessionLastMessageId.  An obsolete invalid response has no meaning.
     if (!isValidMessageList(data, sessionId)) {
+      if (!isLatestSessionHistoryRequest(sessionId, historyRequestId)) return;
       reconcileUncertainSendHistoryFailure(sessionId);
       sessionLastMessageBoundaryKnown[sessionId] = false;
       renderEmptyChat();
@@ -2413,9 +2418,14 @@
       return;
     }
 
-    // Ordinary loads and recovery reads share the same recency boundary.
-    // An older snapshot must not hide a reply or roll back the last ID.
-    if (isSupersededSessionHistory(sessionId, data)) return;
+    // An older valid response may only take over when its message IDs advance
+    // the known boundary.  Otherwise request order and IDs both fail closed.
+    if (!isLatestSessionHistoryRequest(sessionId, historyRequestId) &&
+        !advancesSessionHistory(sessionId, data)) return;
+    if (isSupersededSessionHistory(sessionId, data)) {
+      restoreUncertainSendAfterStaleHistory(sessionId);
+      return;
+    }
 
     // The request may have started before the recovery token was created.
     // Invalidate again when this newer result actually takes over the view.
@@ -2971,6 +2981,16 @@
       : "重新检查";
   }
 
+  function beginSessionHistoryRequest(sessionId) {
+    const requestId = ++sessionHistoryRequestGeneration;
+    sessionHistoryRequestBySession[sessionId] = requestId;
+    return requestId;
+  }
+
+  function isLatestSessionHistoryRequest(sessionId, requestId) {
+    return sessionHistoryRequestBySession[sessionId] === requestId;
+  }
+
   function invalidateUncertainSendRead(sessionId) {
     const recovery = uncertainSendRecoveryBySession[sessionId];
     if (recovery !== null && recovery !== undefined) {
@@ -3003,6 +3023,36 @@
       ? messages[messages.length - 1].id
       : 0;
     return observedLastId < (sessionLastMessageId[sessionId] || 0);
+  }
+
+  function advancesSessionHistory(sessionId, messages) {
+    if (sessionLastMessageBoundaryKnown[sessionId] !== true) return false;
+    const observedLastId = messages.length > 0
+      ? messages[messages.length - 1].id
+      : 0;
+    return observedLastId > (sessionLastMessageId[sessionId] || 0);
+  }
+
+  function restoreUncertainSendAfterStaleHistory(sessionId) {
+    const recovery = uncertainSendRecoveryBySession[sessionId];
+    if (recovery === null || recovery === undefined) {
+      clearStatus();
+      syncUncertainSendRecoveryControl();
+      return;
+    }
+    if (recovery.userMessageId === null) {
+      clearUncertainSendRecovery(sessionId);
+      showStatus(
+        "Request status is uncertain. Review the conversation before resending.",
+        true,
+      );
+      return;
+    }
+    // The stale response invalidated an outstanding recheck without supplying
+    // a usable reply.  Restore the saved-user state instead of Loading....
+    recovery.phase = "pending";
+    showStatus(UNCERTAIN_REPLY_PENDING_TEXT, true);
+    syncUncertainSendRecoveryControl();
   }
 
   function clearInitialUncertainSendDraft(recovery) {
@@ -3091,6 +3141,7 @@
 
   async function runUncertainSendRecovery(recovery, isInitial) {
     const readGeneration = recovery.readGeneration || 0;
+    const historyRequestId = beginSessionHistoryRequest(recovery.sessionId);
     const outcome = await inspectUncertainSend(
       recovery.sessionId,
       recovery.originalText,
@@ -3100,6 +3151,12 @@
     // Newer history, a newer send, or session deletion invalidates this read.
     if (uncertainSendRecoveryBySession[recovery.sessionId] !== recovery ||
         recovery.readGeneration !== readGeneration) return;
+    const hasHistory = outcome.status === "succeeded" ||
+      outcome.status === "user_saved";
+    if (!isLatestSessionHistoryRequest(recovery.sessionId, historyRequestId) &&
+        (!hasHistory || !advancesSessionHistory(
+          recovery.sessionId, outcome.messages,
+        ))) return;
     await applyUncertainSendOutcome(recovery, outcome, isInitial);
   }
 
