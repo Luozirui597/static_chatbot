@@ -1510,3 +1510,126 @@ def test_actual_startup_rejects_verified_generated_column(tmp_path, monkeypatch)
         _run_actual_main_startup(monkeypatch, engine, url)
     assert _compat_snapshot(path) == before
     engine.dispose()
+
+
+def test_actual_startup_rejects_verified_table_trigger_before_writes(
+    tmp_path, monkeypatch
+):
+    engine, url, path = _current_compat_database(
+        tmp_path, "with-verified-trigger.db"
+    )
+    session_id, message_id = _seed_compat_history(engine)
+    _add_verified_teaching_schema(engine, table=True, version=True)
+    with engine.begin() as conn:
+        conn.exec_driver_sql(
+            "INSERT INTO verified_teaching_events "
+            "(message_id, session_id, source_message_id, kind, statement, "
+            "claim_key, replaces_key) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                message_id,
+                session_id,
+                message_id,
+                "fact",
+                "old teaching",
+                "claim",
+                None,
+            ),
+        )
+        conn.exec_driver_sql(
+            "CREATE TRIGGER verified_teaching_events_extra_noop "
+            "AFTER DELETE ON verified_teaching_events BEGIN SELECT 1; END"
+        )
+    before = _compat_snapshot(path)
+
+    from fastapi.testclient import TestClient
+    import backend.main as main_module
+    from backend.session_id_migration import SessionSchemaUnknown
+
+    monkeypatch.setattr(main_module, "database_url", url)
+    monkeypatch.setattr(main_module, "engine", engine)
+    monkeypatch.setattr(
+        main_module,
+        "SessionLocal",
+        sessionmaker(bind=engine, autoflush=False, expire_on_commit=False),
+    )
+    monkeypatch.setattr(
+        main_module,
+        "create_tables",
+        lambda: pytest.fail("startup attempted a write before schema rejection"),
+    )
+
+    assert inspect_session_schema(url) == SCHEMA_UNKNOWN
+    with pytest.raises(SessionSchemaUnknown):
+        with TestClient(main_module.app):
+            pass
+    assert _compat_snapshot(path) == before
+    engine.dispose()
+
+
+def test_verified_trigger_rejection_does_not_reject_other_table_triggers(tmp_path):
+    engine, url, _path = _current_compat_database(
+        tmp_path, "with-message-trigger.db"
+    )
+    with engine.begin() as conn:
+        conn.exec_driver_sql(
+            "CREATE TRIGGER messages_extra_noop "
+            "AFTER DELETE ON messages BEGIN SELECT 1; END"
+        )
+
+    assert inspect_session_schema(url) == SCHEMA_CURRENT
+    engine.dispose()
+
+
+def test_verified_schema_session_delete_isolated_to_target(tmp_path):
+    engine, _url, _path = _current_compat_database(
+        tmp_path, "verified-delete.db"
+    )
+    _add_verified_teaching_schema(engine, table=True, version=True)
+    Local = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+    with Local() as db:
+        target = ChatSession(title="target")
+        other = ChatSession(title="other")
+        db.add_all([target, other])
+        db.flush()
+        messages = [
+            Message(
+                session_id=chat_session.id,
+                role="user",
+                content=chat_session.title,
+                llm_profile_id_snapshot="default",
+                llm_profile_kind_snapshot="fake",
+                llm_model_snapshot="fake",
+                interaction_mode_snapshot="receive_teaching",
+                prompt_version_snapshot="old-prompt",
+                teaching_strategy_snapshot="b",
+            )
+            for chat_session in (target, other)
+        ]
+        db.add_all(messages)
+        db.flush()
+        for message in messages:
+            db.execute(
+                text(
+                    "INSERT INTO verified_teaching_events "
+                    "(message_id, session_id, source_message_id, kind, statement) "
+                    "VALUES (:message_id, :session_id, :message_id, 'fact', :statement)"
+                ),
+                {
+                    "message_id": message.id,
+                    "session_id": message.session_id,
+                    "statement": message.content,
+                },
+            )
+        target_id = target.id
+        other_id = other.id
+        db.commit()
+
+        db.delete(db.get(ChatSession, target_id))
+        db.commit()
+
+        assert [item.id for item in db.query(ChatSession).all()] == [other_id]
+        assert [item.session_id for item in db.query(Message).all()] == [other_id]
+        assert db.execute(
+            text("SELECT session_id FROM verified_teaching_events")
+        ).scalars().all() == [other_id]
+    engine.dispose()

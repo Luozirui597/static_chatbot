@@ -520,6 +520,11 @@ def inspect_session_schema(database_url: str) -> str:
             return SCHEMA_UNKNOWN
         if any(row[0] not in {"table", "index", "trigger"} for row in rows):
             return SCHEMA_UNKNOWN
+        if any(
+            row[0] == "trigger" and row[2] == _VERIFIED_TEACHING_TABLE
+            for row in rows
+        ):
+            return SCHEMA_UNKNOWN
 
         state, _needs = _classify_connection(conn)
         return state
