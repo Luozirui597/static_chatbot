@@ -3077,6 +3077,42 @@
     sessionLastMessageBoundaryKnown[sessionId] = true;
   }
 
+  async function refreshRecoveredSessionTitle(sessionId) {
+    const original = findSessionInList(sessionId);
+    if (original === null) return false;
+    const originalTitle = original.title;
+
+    const result = await fetchAndValidateOneSession(sessionId);
+    if (result.status !== "ok") return false;
+
+    // Only the same, still-unrenamed cache entry may accept this title.
+    // Other sessions and array replacements must not invalidate it.
+    const current = findSessionInList(sessionId);
+    if (current !== original || current.title !== originalTitle) return false;
+    if (result.session.title === originalTitle) return true;
+
+    const index = sessions.indexOf(current);
+    if (index < 0) return false;
+    const updated = Object.assign({}, current, { title: result.session.title });
+    const nextSessions = sessions.slice();
+    nextSessions[index] = updated;
+    sessions = nextSessions;
+
+    // Do not rebuild the list: another session may have a rename draft.
+    const button = findSessionButton(
+      sessionListEl.querySelectorAll(".session-select-btn"),
+      sessionId,
+    );
+    if (button !== null) {
+      const label = button.querySelector(".session-item-label");
+      if (label !== null) label.textContent = updated.title;
+    }
+    if (currentSessionId === sessionId) {
+      sessionTitleEl.textContent = updated.title;
+    }
+    return true;
+  }
+
   async function applyUncertainSendOutcome(recovery, outcome, isInitial) {
     const sessionId = recovery.sessionId;
     if ((outcome.status === "succeeded" || outcome.status === "user_saved") &&
@@ -3102,6 +3138,8 @@
         scrollMessagesToBottom();
         clearStatus();
       }
+      // Title metadata is best-effort and must not delay recovery or resend.
+      void refreshRecoveredSessionTitle(sessionId);
       return;
     }
 

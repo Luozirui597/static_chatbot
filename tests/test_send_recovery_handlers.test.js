@@ -131,6 +131,7 @@ function buildHarness() {
     async refreshOneSessionCompatibility(id) {
       context.compatibilityRefreshes.push(id);
     },
+    async fetchAndValidateOneSession() { return { status: "failed" }; },
   };
   vm.createContext(context);
   const names = [
@@ -141,7 +142,8 @@ function buildHarness() {
     "isSupersededSessionHistory", "advancesSessionHistory",
     "restoreUncertainSendAfterStaleHistory", "inspectUncertainSendHistory",
     "clearInitialUncertainSendDraft", "updateUncertainSendHistory",
-    "applyUncertainSendOutcome", "runUncertainSendRecovery",
+    "findSessionInList", "refreshRecoveredSessionTitle", "applyUncertainSendOutcome",
+    "runUncertainSendRecovery",
     "recheckUncertainSend", "loadMessages", "removeSessionLocally",
   ];
   vm.runInContext(names.map(extractFunction).join("\n\n"), context);
@@ -725,6 +727,28 @@ describe("real send-failure recovery handlers", function () {
     assert.equal(h.postCount, 0);
   });
 
+  it("first-message recovery refreshes the New Chat title", async function () {
+    reset(h, { boundary: 0, inputValue: "first message" });
+    h.sessions = [{ id: 7, title: "New Chat" }];
+    h.refreshRecoveredSessionTitle = function (sessionId) {
+      assert.equal(sessionId, 7);
+      h.sessions[0].title = "first message";
+    };
+    const recovered = [
+      { id: 6, role: "user", content: "first message" },
+      { id: 7, role: "assistant", content: "late answer" },
+    ];
+
+    await h.applyUncertainSendOutcome(
+      { sessionId: 7, inputContext: null },
+      { status: "succeeded", messages: recovered, observedLastMessageId: 7 },
+      false,
+    );
+
+    assert.equal(h.rendered, recovered);
+    assert.equal(h.sessions[0].title, "first message");
+  });
+
   it("session deletion invalidates an outstanding recheck", async function () {
     reset(h, { inputValue: "hello", messages: [
       { id: 6, role: "user", content: "hello" },
@@ -748,6 +772,349 @@ describe("real send-failure recovery handlers", function () {
     assert.equal(h.sessions.some(function (item) { return item.id === 7; }), false);
   });
 
+});
+
+function installTitleRefreshHarness(h, sessionIds) {
+  h.sessions = sessionIds.map(function (id) {
+    return {
+      id: id,
+      title: "New Chat " + id,
+      interaction_mode: "receive_teaching",
+      llm_profile_status: "ready",
+      updated_at: "old-" + id,
+    };
+  });
+  h.currentSessionId = sessionIds[0];
+  h.sessionTitleEl = { textContent: h.sessions[0].title };
+  h.titleLabels = {};
+  h.titleButtons = h.sessions.map(function (session) {
+    const label = { textContent: session.title };
+    h.titleLabels[session.id] = label;
+    return {
+      dataset: { sessionId: String(session.id) },
+      querySelector: function (selector) {
+        return selector === ".session-item-label" ? label : null;
+      },
+    };
+  });
+  h.sessionListEl = {
+    querySelectorAll: function () { return h.titleButtons; },
+  };
+  h.findSessionButton = function (buttons, sessionId) {
+    for (const button of buttons) {
+      if (button.dataset.sessionId === String(sessionId)) return button;
+    }
+    return null;
+  };
+  h.titleRequests = [];
+  h.fetchAndValidateOneSession = function (sessionId) {
+    const request = { sessionId: sessionId };
+    request.promise = new Promise(function (resolve) { request.resolve = resolve; });
+    h.titleRequests.push(request);
+    return request.promise;
+  };
+  h.fullListRenders = 0;
+  h.fullUiSyncs = 0;
+  h.renderSessionListOrError = function () { h.fullListRenders += 1; };
+  h.syncCurrentSessionUI = function () { h.fullUiSyncs += 1; };
+  return h;
+}
+
+function buildTitleRefreshHarness(sessionIds) {
+  return installTitleRefreshHarness(buildHarness(), sessionIds || [7, 8]);
+}
+
+function recoveredTitleResult(sessionId, title) {
+  return {
+    status: "ok",
+    session: {
+      id: sessionId,
+      title: title,
+      interaction_mode: "corrective",
+      llm_profile_status: "ready",
+      updated_at: "new-" + sessionId,
+    },
+  };
+}
+
+async function settleTitleRequest(request, result) {
+  request.resolve(result);
+  await Promise.resolve();
+  await Promise.resolve();
+}
+
+describe("recovered session title refresh", function () {
+  it("does not block message recovery and updates only the selected target title", async function () {
+    const h = buildTitleRefreshHarness();
+    const originalTarget = h.sessions[0];
+    const originalOther = h.sessions[1];
+    h.sessionLastMessageId[7] = 0;
+    h.sessionLastMessageBoundaryKnown[7] = true;
+    h.inputEl.value = "next draft";
+    h.postCount = 1;
+    const recovered = [
+      { id: 6, role: "user", content: "first message" },
+      { id: 7, role: "assistant", content: "late answer" },
+    ];
+
+    await h.applyUncertainSendOutcome(
+      { sessionId: 7, inputContext: null },
+      { status: "succeeded", messages: recovered, observedLastMessageId: 7 },
+      false,
+    );
+
+    assert.equal(h.rendered, recovered);
+    assert.equal(h.titleRequests.length, 1);
+    assert.equal(h.sessions[0].title, "New Chat 7");
+    assert.equal(h.titleLabels[7].textContent, "New Chat 7");
+    assert.equal(h.sessionTitleEl.textContent, "New Chat 7");
+    assert.equal(h.postCount, 1);
+    assert.equal(h.refreshCount, 0);
+
+    await settleTitleRequest(
+      h.titleRequests[0],
+      recoveredTitleResult(7, "first message"),
+    );
+
+    assert.notEqual(h.sessions[0], originalTarget);
+    assert.equal(h.sessions[0].title, "first message");
+    assert.equal(h.sessions[0].interaction_mode, "receive_teaching");
+    assert.equal(h.sessions[0].updated_at, "old-7");
+    assert.equal(h.sessions[1], originalOther);
+    assert.equal(h.titleLabels[7].textContent, "first message");
+    assert.equal(h.sessionTitleEl.textContent, "first message");
+    assert.equal(h.inputEl.value, "next draft");
+    assert.equal(h.sessionLastMessageId[7], 7);
+    assert.equal(h.postCount, 1);
+    assert.equal(h.refreshCount, 0);
+    assert.equal(h.fullListRenders, 0);
+    assert.equal(h.fullUiSyncs, 0);
+  });
+
+  it("allows concurrent A and B title reads in either return order", async function () {
+    for (const order of [[7, 8], [8, 7]]) {
+      const h = buildTitleRefreshHarness();
+      h.currentSessionId = 8;
+      h.sessionTitleEl.textContent = "New Chat 8";
+      const promises = {
+        7: h.refreshRecoveredSessionTitle(7),
+        8: h.refreshRecoveredSessionTitle(8),
+      };
+      const requests = {};
+      for (const request of h.titleRequests) requests[request.sessionId] = request;
+
+      requests[order[0]].resolve(recoveredTitleResult(order[0], "Title " + order[0]));
+      await promises[order[0]];
+      assert.equal(h.sessions.find(function (s) { return s.id === order[0]; }).title,
+        "Title " + order[0]);
+
+      requests[order[1]].resolve(recoveredTitleResult(order[1], "Title " + order[1]));
+      await promises[order[1]];
+      assert.equal(h.sessions.find(function (s) { return s.id === 7; }).title, "Title 7");
+      assert.equal(h.sessions.find(function (s) { return s.id === 8; }).title, "Title 8");
+      assert.equal(h.titleLabels[7].textContent, "Title 7");
+      assert.equal(h.titleLabels[8].textContent, "Title 8");
+      assert.equal(h.sessionTitleEl.textContent, "Title 8");
+      assert.equal(h.postCount, 0);
+      assert.equal(h.refreshCount, 0);
+      assert.equal(h.fullListRenders, 0);
+      assert.equal(h.fullUiSyncs, 0);
+    }
+  });
+
+  it("drops a late title after a manual rename or mode update", async function () {
+    for (const replaceTarget of [true, false]) {
+      const h = buildTitleRefreshHarness();
+      const original = h.sessions[0];
+      const pending = h.refreshRecoveredSessionTitle(7);
+      const updated = Object.assign({}, original, {
+        title: "Manual title",
+        interaction_mode: "corrective",
+      });
+      if (replaceTarget) {
+        h.sessions[0] = updated;
+      } else {
+        original.title = updated.title;
+        original.interaction_mode = updated.interaction_mode;
+      }
+      h.titleLabels[7].textContent = "Manual title";
+      h.sessionTitleEl.textContent = "Manual title";
+      h.currentInteractionModeDraft = "corrective";
+
+      h.titleRequests[0].resolve(recoveredTitleResult(7, "stale automatic title"));
+      assert.equal(await pending, false);
+      assert.equal(h.sessions[0].title, "Manual title");
+      assert.equal(h.sessions[0].interaction_mode, "corrective");
+      assert.equal(h.titleLabels[7].textContent, "Manual title");
+      assert.equal(h.sessionTitleEl.textContent, "Manual title");
+      assert.equal(h.currentInteractionModeDraft, "corrective");
+      assert.equal(h.postCount, 0);
+      assert.equal(h.refreshCount, 0);
+    }
+  });
+
+  it("allows a second user send and drops the old title after its list refresh", async function () {
+    const h = installTitleRefreshHarness(buildSendHarness(), [7, 8]);
+    h.sessionLastMessageId[7] = 0;
+    h.sessionLastMessageBoundaryKnown[7] = true;
+    h.postCount = 1;
+    await h.applyUncertainSendOutcome(
+      { sessionId: 7, inputContext: null },
+      {
+        status: "succeeded",
+        messages: [
+          { id: 6, role: "user", content: "first" },
+          { id: 7, role: "assistant", content: "first answer" },
+        ],
+        observedLastMessageId: 7,
+      },
+      false,
+    );
+    assert.equal(h.titleRequests.length, 1);
+    assert.equal(h.postCount, 1);
+    assert.equal(h.refreshCount, 0);
+
+    h.inputEl.value = "second";
+    h.sendSessionMessageRequest = async function () {
+      h.postCount += 1;
+      return {
+        user_message: { id: 20, role: "user", content: "second" },
+        assistant_message: { id: 21, role: "assistant", content: "second answer" },
+      };
+    };
+    h.refreshSessions = async function () {
+      h.refreshCount += 1;
+      const latest = Object.assign({}, h.sessions[0], {
+        title: "second send title",
+        interaction_mode: "corrective",
+      });
+      h.sessions = [latest, h.sessions[1]];
+      h.titleLabels[7].textContent = latest.title;
+      h.sessionTitleEl.textContent = latest.title;
+    };
+
+    await h.sendMessage("second");
+    assert.equal(h.postCount, 2);
+    assert.equal(h.refreshCount, 1);
+    assert.equal(h.appended.length, 2);
+    assert.equal(h.sessionLastMessageId[7], 21);
+
+    await settleTitleRequest(
+      h.titleRequests[0],
+      recoveredTitleResult(7, "stale first-message title"),
+    );
+    assert.equal(h.sessions[0].title, "second send title");
+    assert.equal(h.sessions[0].interaction_mode, "corrective");
+    assert.equal(h.titleLabels[7].textContent, "second send title");
+    assert.equal(h.sessionTitleEl.textContent, "second send title");
+    assert.equal(h.postCount, 2);
+    assert.equal(h.refreshCount, 1);
+  });
+
+  it("ignores failed, invalid, and 404 title responses without removal", async function () {
+    for (const result of [
+      { status: "failed" },
+      { status: "invalid_response" },
+      { status: "not_found" },
+    ]) {
+      const h = buildTitleRefreshHarness();
+      const originalArray = h.sessions;
+      const originalTarget = h.sessions[0];
+      h.inputEl.value = "unchanged draft";
+      h.removeSessionLocally = function () { throw new Error("must not remove"); };
+      const pending = h.refreshRecoveredSessionTitle(7);
+      h.titleRequests[0].resolve(result);
+      assert.equal(await pending, false);
+      assert.equal(h.sessions, originalArray);
+      assert.equal(h.sessions[0], originalTarget);
+      assert.equal(h.sessions[0].title, "New Chat 7");
+      assert.equal(h.currentSessionId, 7);
+      assert.equal(h.sessionTitleEl.textContent, "New Chat 7");
+      assert.equal(h.titleLabels[7].textContent, "New Chat 7");
+      assert.equal(h.inputEl.value, "unchanged draft");
+      assert.equal(h.lastStatus, null);
+      assert.equal(h.postCount, 0);
+      assert.equal(h.refreshCount, 0);
+    }
+  });
+
+  it("does not reinsert a target deleted while its title read is pending", async function () {
+    const h = buildTitleRefreshHarness();
+    const other = h.sessions[1];
+    const otherMessages = [{ id: 30, role: "assistant", content: "session eight" }];
+    h.currentSessionId = 8;
+    h.sessionTitleEl.textContent = "New Chat 8";
+    h.rendered = otherMessages;
+    h.inputEl.value = "session eight draft";
+    const pending = h.refreshRecoveredSessionTitle(7);
+    h.removeSessionLocally(7);
+    h.titleRequests[0].resolve(recoveredTitleResult(7, "deleted title"));
+    assert.equal(await pending, false);
+    assert.equal(h.sessions.some(function (s) { return s.id === 7; }), false);
+    assert.equal(h.sessions[0], other);
+    assert.equal(h.currentSessionId, 8);
+    assert.equal(h.rendered, otherMessages);
+    assert.equal(h.inputEl.value, "session eight draft");
+    assert.equal(h.sessionTitleEl.textContent, "New Chat 8");
+    assert.equal(h.postCount, 0);
+    assert.equal(h.refreshCount, 0);
+  });
+
+  it("keeps 409 and 503 send protection after a title refresh", async function () {
+    for (const block of ["conflict", "profile_unavailable"]) {
+      const h = buildTitleRefreshHarness();
+      h.sessionSendBlocks[7] = block;
+      const uncertain = { requestedProfileId: "other" };
+      h.sessionSwitchUncertain[7] = uncertain;
+      const pending = h.refreshRecoveredSessionTitle(7);
+      h.titleRequests[0].resolve(recoveredTitleResult(7, "recovered title"));
+      assert.equal(await pending, true);
+      assert.equal(h.sessions[0].title, "recovered title");
+      assert.equal(h.sessionSendBlocks[7], block);
+      assert.equal(h.sessionSwitchUncertain[7], uncertain);
+      assert.equal(h.fullUiSyncs, 0);
+      assert.equal(h.postCount, 0);
+      assert.equal(h.refreshCount, 0);
+    }
+  });
+
+  it("background title updates preserve B messages, drafts, and rename input", async function () {
+    const h = buildTitleRefreshHarness();
+    const other = h.sessions[1];
+    const otherMessages = [{ id: 30, role: "assistant", content: "session eight" }];
+    const renameInput = { value: "B unsaved rename", focused: true };
+    h.currentSessionId = 8;
+    h.sessionTitleEl.textContent = "New Chat 8";
+    h.rendered = otherMessages;
+    h.inputEl.value = "B message draft";
+    h.inputEditGeneration = 4;
+    h.lastStatus = { text: "B status", isError: false };
+    h.isRenaming = true;
+    h.renamingSessionId = 8;
+
+    const pending = h.refreshRecoveredSessionTitle(7);
+    h.titleRequests[0].resolve(recoveredTitleResult(7, "A recovered title"));
+    assert.equal(await pending, true);
+
+    assert.equal(h.sessions.find(function (s) { return s.id === 7; }).title,
+      "A recovered title");
+    assert.equal(h.sessions[1], other);
+    assert.equal(h.titleLabels[7].textContent, "A recovered title");
+    assert.equal(h.titleLabels[8].textContent, "New Chat 8");
+    assert.equal(h.sessionTitleEl.textContent, "New Chat 8");
+    assert.equal(h.rendered, otherMessages);
+    assert.equal(h.inputEl.value, "B message draft");
+    assert.equal(h.inputEditGeneration, 4);
+    assert.equal(h.lastStatus.text, "B status");
+    assert.equal(renameInput.value, "B unsaved rename");
+    assert.equal(renameInput.focused, true);
+    assert.equal(h.isRenaming, true);
+    assert.equal(h.renamingSessionId, 8);
+    assert.equal(h.fullListRenders, 0);
+    assert.equal(h.fullUiSyncs, 0);
+    assert.equal(h.postCount, 0);
+    assert.equal(h.refreshCount, 0);
+  });
 });
 
 function buildSendHarness() {
