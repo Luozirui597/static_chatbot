@@ -2929,7 +2929,9 @@
         return;
       }
 
-      // A valid send result is newer than any outstanding recovery read.
+      // A valid send result is newer than any outstanding history or
+      // recovery read for this session, including its failures and 404s.
+      beginSessionHistoryRequest(sendingSessionId);
       clearUncertainSendRecovery(sendingSessionId);
 
       // --- Success --------------------------------------------------

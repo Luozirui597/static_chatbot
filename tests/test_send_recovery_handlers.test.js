@@ -900,6 +900,85 @@ describe("real sendMessage success/session guard", function () {
     assert.equal(h.appended.length, 2);
     assert.equal(h.postCount, 2);
   });
+
+  async function finishSendBeforeOldHistory(outcome) {
+    const h = buildSendHarness();
+    h.currentSessionId = 7;
+    h.currentProfileDraftId = null;
+    h.sessionLastMessageId[7] = 5;
+    h.sessionLastMessageBoundaryKnown[7] = true;
+    h.inputEl.value = "hello";
+    h.fetchMode = "defer";
+    h.registry = function () { return {}; };
+    h.planProfileDraftForSelection = function () { return {}; };
+    h.applySelectionDraftPlan = function () {};
+    h.findSessionInList = function (id) {
+      return h.sessions.find(function (item) { return item.id === id; });
+    };
+    h.setInteractionModeDraftForSession = function () {};
+    h.renderInteractionModeBar = function () {};
+    h.loadHistoryReviewSession = function () {};
+
+    const oldHistoryLoad = h.loadMessages(7);
+    h.rendered = [];
+    h.appendMessage = function (role, content) {
+      h.appended.push({ role: role, content: content });
+      h.rendered.push({
+        id: role === "user" ? 10 : 11,
+        role: role,
+        content: content,
+      });
+    };
+    h.sendSessionMessageRequest = async function (sessionId, text) {
+      h.postCount += 1;
+      assert.equal(sessionId, 7);
+      assert.equal(text, "hello");
+      return {
+        user_message: { id: 10, role: "user", content: "hello" },
+        assistant_message: { id: 11, role: "assistant", content: "answer" },
+      };
+    };
+
+    await h.sendMessage("hello");
+    assert.equal(h.rendered.length, 2);
+    assert.equal(h.rendered[1].content, "answer");
+    assert.equal(h.lastStatus, null);
+    h.inputEl.value = "next draft";
+    h.inputEditGeneration += 1;
+
+    if (outcome === "reject") {
+      h.deferredRejects[0](new Error("stale history failure"));
+    } else if (outcome === "invalid") {
+      h.deferredResolves[0](null);
+    } else {
+      h.deferredRejects[0](new h.ApiError(404, "stale not found"));
+    }
+    await oldHistoryLoad;
+
+    assert.equal(h.currentSessionId, 7);
+    assert.equal(h.sessions.length, 2);
+    assert.equal(h.sessions.some(function (item) { return item.id === 7; }), true);
+    assert.equal(h.rendered.length, 2);
+    assert.equal(h.rendered[1].content, "answer");
+    assert.equal(h.sessionLastMessageId[7], 11);
+    assert.equal(h.sessionLastMessageBoundaryKnown[7], true);
+    assert.equal(h.inputEl.value, "next draft");
+    assert.equal(h.lastStatus, null);
+    assert.equal(h.postCount, 1);
+  }
+
+  it("a rejected history GET started before a successful send cannot clear the reply", async function () {
+    await finishSendBeforeOldHistory("reject");
+  });
+
+  it("an invalid history GET started before a successful send cannot clear the reply", async function () {
+    await finishSendBeforeOldHistory("invalid");
+  });
+
+  it("a stale 404 history GET started before a successful send cannot remove the session", async function () {
+    await finishSendBeforeOldHistory("404");
+  });
+
   it("New Chat hides the previous session's pending recheck button", async function () {
     const h = buildSendHarness();
     h.currentSessionId = 7;
