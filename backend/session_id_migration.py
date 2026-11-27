@@ -54,6 +54,36 @@ REQUIRED_TABLES = (
     "history_review_findings",
 )
 OPTIONAL_TABLES = ("session_teaching_strategies", "message_teaching_strategies")
+_VERIFIED_TEACHING_TABLE = "verified_teaching_events"
+_VERIFIED_TEACHING_VERSION = "verified_teaching_v1"
+# This completed experiment is recognised only during read-only schema
+# classification. It is deliberately absent from Base.metadata and from
+# OPTIONAL_TABLES, whose maintenance path creates missing tables.
+_STARTUP_COMPAT_TABLES = (_VERIFIED_TEACHING_TABLE,)
+_VERIFIED_TEACHING_DDL = """
+CREATE TABLE verified_teaching_events (
+    message_id INTEGER NOT NULL,
+    session_id INTEGER NOT NULL,
+    source_message_id INTEGER NOT NULL,
+    kind VARCHAR(16) NOT NULL,
+    statement TEXT NOT NULL,
+    claim_key TEXT,
+    replaces_key TEXT,
+    PRIMARY KEY (message_id),
+    CONSTRAINT fk_verified_teaching_event_message
+        FOREIGN KEY(message_id, session_id)
+        REFERENCES messages (id, session_id) ON DELETE CASCADE,
+    CONSTRAINT fk_verified_teaching_event_source
+        FOREIGN KEY(source_message_id, session_id)
+        REFERENCES messages (id, session_id) ON DELETE CASCADE,
+    CONSTRAINT ck_verified_teaching_event_kind CHECK (
+        kind IN (
+            'fact', 'rule', 'correction', 'withdrawal',
+            'pending', 'pending_change', 'asked', 'refused'
+        )
+    )
+)
+"""
 COMMIT_NOT_COMMITTED = "not_committed"
 COMMIT_UNKNOWN = "commit_unknown"
 COMMIT_COMMITTED = "committed"
@@ -348,9 +378,14 @@ def _expected_shapes() -> dict[str, _TableShape]:
             conn.execute(
                 str(CreateTable(table).compile(dialect=sqlite_dialect.dialect()))
             )
+        # Build the retired experiment's expected shape only in memory. This
+        # does not make it part of the application's metadata or migrations.
+        conn.execute(_VERIFIED_TEACHING_DDL)
         return {
             name: _table_shape(conn, name)
-            for name in REQUIRED_TABLES + OPTIONAL_TABLES
+            for name in (
+                REQUIRED_TABLES + OPTIONAL_TABLES + _STARTUP_COMPAT_TABLES
+            )
             if _table_shape(conn, name) is not None
         }
     finally:
@@ -367,15 +402,24 @@ def _check_versions(conn: sqlite3.Connection) -> set[str]:
 def _classify_connection(conn: sqlite3.Connection) -> tuple[str, set[str]]:
     expected = _expected_shapes()
     actual: dict[str, _TableShape | None] = {}
+    startup_optional_tables = OPTIONAL_TABLES + _STARTUP_COMPAT_TABLES
     for name in REQUIRED_TABLES + tuple(
-        name for name in OPTIONAL_TABLES if _table_shape(conn, name) is not None
+        name
+        for name in startup_optional_tables
+        if _table_shape(conn, name) is not None
     ):
         shape = _table_shape(conn, name)
         if shape is None or not shape.valid:
             return SCHEMA_UNKNOWN, set()
         actual[name] = shape
     versions = _check_versions(conn)
-    if "teaching_strategies_v1" in versions and any(name not in actual for name in OPTIONAL_TABLES):
+    if "teaching_strategies_v1" in versions and any(
+        name not in actual for name in OPTIONAL_TABLES
+    ):
+        return SCHEMA_UNKNOWN, set()
+    verified_table_present = _VERIFIED_TEACHING_TABLE in actual
+    verified_version_present = _VERIFIED_TEACHING_VERSION in versions
+    if verified_table_present != verified_version_present:
         return SCHEMA_UNKNOWN, set()
     needs: set[str] = set()
     for name in actual:
@@ -454,7 +498,12 @@ def inspect_session_schema(database_url: str) -> str:
         tables = {
             row[1]: (row[3] or "") for row in rows if row[0] == "table"
         }
-        if not APP_TABLES.issubset(tables) or not set(tables).issubset(APP_TABLES | set(OPTIONAL_TABLES)):
+        allowed_tables = APP_TABLES | set(
+            OPTIONAL_TABLES + _STARTUP_COMPAT_TABLES
+        )
+        if not APP_TABLES.issubset(tables) or not set(tables).issubset(
+            allowed_tables
+        ):
             return SCHEMA_UNKNOWN
         if not all(tables.get(name, "").strip() for name in REQUIRED_TABLES):
             return SCHEMA_UNKNOWN

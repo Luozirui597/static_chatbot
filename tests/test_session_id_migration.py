@@ -1257,3 +1257,235 @@ def test_comment_autoincrement_is_not_current_and_migrates(tmp_path):
     finally:
         conn.close()
     engine.dispose()
+
+
+_VERIFIED_TEACHING_TEST_DDL = """
+CREATE TABLE verified_teaching_events (
+    message_id INTEGER NOT NULL,
+    session_id INTEGER NOT NULL,
+    source_message_id INTEGER NOT NULL,
+    kind VARCHAR(16) NOT NULL,
+    statement TEXT NOT NULL,
+    claim_key TEXT,
+    replaces_key TEXT,
+    PRIMARY KEY (message_id),
+    CONSTRAINT fk_verified_teaching_event_message
+        FOREIGN KEY(message_id, session_id)
+        REFERENCES messages (id, session_id) ON DELETE CASCADE,
+    CONSTRAINT fk_verified_teaching_event_source
+        FOREIGN KEY(source_message_id, session_id)
+        REFERENCES messages (id, session_id) ON DELETE CASCADE,
+    CONSTRAINT ck_verified_teaching_event_kind CHECK (
+        kind IN (
+            'fact', 'rule', 'correction', 'withdrawal',
+            'pending', 'pending_change', 'asked', 'refused'
+        )
+    )
+)
+"""
+
+
+def _current_compat_database(tmp_path: Path, name: str):
+    path = tmp_path / name
+    url = f"sqlite:///{path}"
+    engine = create_database_engine(url)
+    create_tables(engine)
+    run_migrations(engine)
+    return engine, url, path
+
+
+def _seed_compat_history(engine):
+    Local = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+    with Local() as db:
+        chat_session = ChatSession(title="compat")
+        chat_session.teaching_strategy = "b"
+        db.add(chat_session)
+        db.flush()
+        message = Message(
+            session_id=chat_session.id,
+            role="user",
+            content="old teaching",
+            llm_profile_id_snapshot="default",
+            llm_profile_kind_snapshot="fake",
+            llm_model_snapshot="fake",
+            interaction_mode_snapshot="receive_teaching",
+            prompt_version_snapshot="old-prompt",
+        )
+        message.teaching_strategy_snapshot = "b"
+        db.add(message)
+        db.commit()
+        return chat_session.id, message.id
+
+
+def _add_verified_teaching_schema(
+    engine, *, table: bool, version: bool, valid_shape: bool = True
+):
+    with engine.begin() as conn:
+        if table:
+            conn.exec_driver_sql(
+                _VERIFIED_TEACHING_TEST_DDL
+                if valid_shape
+                else "CREATE TABLE verified_teaching_events "
+                "(message_id INTEGER PRIMARY KEY)"
+            )
+            if valid_shape:
+                conn.exec_driver_sql(
+                    "CREATE INDEX ix_verified_teaching_events_session_id "
+                    "ON verified_teaching_events(session_id)"
+                )
+        if version:
+            conn.exec_driver_sql(
+                "INSERT INTO schema_migrations(version) "
+                "VALUES ('verified_teaching_v1')"
+            )
+
+
+def _compat_snapshot(path: Path):
+    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    try:
+        has_verified = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' "
+            "AND name='verified_teaching_events'"
+        ).fetchone() is not None
+        session_settings = conn.execute(
+            "SELECT session_id, strategy FROM session_teaching_strategies "
+            "ORDER BY session_id"
+        ).fetchall()
+        message_snapshots = conn.execute(
+            "SELECT message_id, strategy FROM message_teaching_strategies "
+            "ORDER BY message_id"
+        ).fetchall()
+        events = conn.execute(
+            "SELECT message_id, session_id, source_message_id, kind, "
+            "statement, claim_key, replaces_key "
+            "FROM verified_teaching_events ORDER BY message_id"
+        ).fetchall() if has_verified else []
+        versions = conn.execute(
+            "SELECT version FROM schema_migrations ORDER BY version"
+        ).fetchall()
+        return has_verified, session_settings, message_snapshots, events, versions
+    finally:
+        conn.close()
+
+
+def _run_actual_main_startup(monkeypatch, engine, url):
+    from fastapi.testclient import TestClient
+    import backend.main as main_module
+
+    monkeypatch.setattr(main_module, "database_url", url)
+    monkeypatch.setattr(main_module, "engine", engine)
+    monkeypatch.setattr(
+        main_module, "SessionLocal",
+        sessionmaker(bind=engine, autoflush=False, expire_on_commit=False),
+    )
+    monkeypatch.setattr(
+        main_module, "create_tables", lambda: create_tables(engine)
+    )
+    with TestClient(main_module.app):
+        pass
+
+
+@pytest.mark.parametrize(
+    "table,version,valid_shape,expected",
+    [
+        (False, False, True, SCHEMA_CURRENT),
+        (True, True, True, SCHEMA_CURRENT),
+        (True, False, True, SCHEMA_UNKNOWN),
+        (False, True, True, SCHEMA_UNKNOWN),
+        (True, True, False, SCHEMA_UNKNOWN),
+    ],
+)
+def test_verified_teaching_compatibility_matrix(
+    tmp_path, table, version, valid_shape, expected
+):
+    engine, url, _path = _current_compat_database(
+        tmp_path, "verified-matrix.db"
+    )
+    _add_verified_teaching_schema(
+        engine, table=table, version=version, valid_shape=valid_shape
+    )
+    assert "verified_teaching_events" not in Base.metadata.tables
+    assert inspect_session_schema(url) == expected
+    if expected == SCHEMA_UNKNOWN:
+        from backend.session_id_migration import (
+            SessionSchemaUnknown,
+            assert_startup_schema,
+        )
+
+        with pytest.raises(SessionSchemaUnknown):
+            assert_startup_schema(url)
+    engine.dispose()
+
+
+def test_actual_startup_empty_database_never_creates_verified_schema(
+    tmp_path, monkeypatch
+):
+    path = tmp_path / "empty-startup.db"
+    url = f"sqlite:///{path}"
+    engine = create_database_engine(url)
+    assert inspect_session_schema(url) == SCHEMA_NEW
+
+    _run_actual_main_startup(monkeypatch, engine, url)
+    first = _compat_snapshot(path)
+    assert inspect_session_schema(url) == SCHEMA_CURRENT
+    assert first[0] is False
+    assert ("verified_teaching_v1",) not in first[4]
+
+    _run_actual_main_startup(monkeypatch, engine, url)
+    assert _compat_snapshot(path) == first
+    engine.dispose()
+
+
+def test_actual_startup_without_verified_schema_preserves_history(
+    tmp_path, monkeypatch
+):
+    engine, url, path = _current_compat_database(
+        tmp_path, "without-verified.db"
+    )
+    _seed_compat_history(engine)
+    before = _compat_snapshot(path)
+    assert before[0] is False
+    assert before[1] == [(1, "b")]
+    assert before[2] == [(1, "b")]
+
+    _run_actual_main_startup(monkeypatch, engine, url)
+    after = _compat_snapshot(path)
+    assert after[:4] == before[:4]
+    assert ("verified_teaching_v1",) not in before[4]
+    assert ("verified_teaching_v1",) not in after[4]
+    engine.dispose()
+
+
+def test_actual_startup_with_verified_schema_preserves_events_and_history(
+    tmp_path, monkeypatch
+):
+    engine, url, path = _current_compat_database(tmp_path, "with-verified.db")
+    session_id, message_id = _seed_compat_history(engine)
+    _add_verified_teaching_schema(engine, table=True, version=True)
+    with engine.begin() as conn:
+        conn.exec_driver_sql(
+            "INSERT INTO verified_teaching_events "
+            "(message_id, session_id, source_message_id, kind, statement, "
+            "claim_key, replaces_key) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                message_id,
+                session_id,
+                message_id,
+                "fact",
+                "old teaching",
+                "claim",
+                None,
+            ),
+        )
+    before = _compat_snapshot(path)
+    assert len(before[3]) == 1
+
+    _run_actual_main_startup(monkeypatch, engine, url)
+    assert inspect_session_schema(url) == SCHEMA_CURRENT
+    first_after = _compat_snapshot(path)
+    assert first_after[:4] == before[:4]
+    assert ("verified_teaching_v1",) in before[4]
+    assert ("verified_teaching_v1",) in first_after[4]
+    _run_actual_main_startup(monkeypatch, engine, url)
+    assert _compat_snapshot(path) == first_after
+    engine.dispose()
