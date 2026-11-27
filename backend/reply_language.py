@@ -738,6 +738,13 @@ def validate_reply_language(
     visible = _strip_protected(
         reply, current_text=current_text, evidence_texts=evidence_texts
     )
+    # Ignore only the exact prompt-mandated inference marker in this validation
+    # copy. The stored and returned reply keeps its original label and format.
+    visible = re.sub(
+        r"(?<![A-Za-z0-9_\[\]])\[inferred\](?![A-Za-z0-9_\[\]])",
+        " ",
+        visible,
+    )
     has_cjk = _cjk(visible)
     words = _WORD_RE.findall(visible)
     has_latin = bool(words)

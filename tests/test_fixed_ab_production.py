@@ -192,6 +192,42 @@ def test_actual_production_service_returns_404_for_missing_session(
     assert client.get("/api/sessions").json() == []
 
 
+@pytest.mark.parametrize("label", ["[inferred]", "`[inferred]`"])
+def test_actual_production_service_preserves_exact_inferred_label(
+    production_client, monkeypatch, label
+):
+    client, factory, calls = production_client
+    reply = f"根据两条事实和已教规则，可以推出松塔联络灯标。{label}"
+
+    async def generate(messages, **kwargs):
+        calls.append(copy.deepcopy(messages))
+        return reply
+
+    monkeypatch.setattr(
+        main_module.chat_service._profiles.default.client, "generate", generate
+    )
+    created = client.post("/api/sessions")
+    assert created.status_code == 201, created.text
+    session_id = created.json()["id"]
+    response = client.post(
+        f"/api/sessions/{session_id}/messages",
+        json={"message": "请根据已教规则完成一步推导。"},
+    )
+    assert response.status_code == 200, response.text
+    assistant = response.json()["assistant_message"]
+    assert assistant["content"] == reply
+    assert assistant["teaching_strategy_snapshot"] == "ab"
+    with factory() as db:
+        saved = db.scalars(
+            select(Message).where(
+                Message.session_id == session_id,
+                Message.role == "assistant",
+            )
+        ).one()
+        assert saved.content == reply
+        assert saved.teaching_strategy_snapshot == "ab"
+
+
 def test_actual_production_service_preserves_corrective_and_legacy_chat(
     production_client,
 ):

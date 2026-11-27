@@ -121,6 +121,42 @@ def test_chinese_rejects_unprotected_english():
         )
 
 
+@pytest.mark.parametrize("label", ["[inferred]", "`[inferred]`"])
+def test_chinese_inference_allows_exact_inferred_label(label):
+    validate_reply_language(
+        f"根据两条事实和已教规则，可以推出松塔联络灯标。{label}",
+        target="zh",
+        current_text="请根据已教规则完成一步推导。",
+    )
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "根据规则可以推出结论。[inferred] This is English prose.",
+        "根据规则可以推出结论。[verified]",
+        "根据规则可以推出结论。[INFERRED]",
+    ],
+)
+def test_inferred_exemption_does_not_protect_other_english(reply):
+    with pytest.raises(ReplyLanguageMismatchError):
+        validate_reply_language(
+            reply,
+            target="zh",
+            current_text="请根据已教规则完成一步推导。",
+        )
+
+
+@pytest.mark.parametrize("reply", ["[inferred]", "`[inferred]`"])
+def test_inferred_label_alone_is_not_a_teaching_reply(reply):
+    with pytest.raises(ReplyLanguageMismatchError):
+        validate_reply_language(
+            reply,
+            target="zh",
+            current_text="请根据已教规则完成一步推导。",
+        )
+
+
 def test_fake_client_uses_instruction_language():
     import asyncio
 
