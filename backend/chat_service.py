@@ -1348,8 +1348,6 @@ class ChatService:
     async def switch_teaching_strategy(self, session_id: int, strategy: str, db: Session) -> ChatSession:
         if not is_valid_teaching_strategy(strategy):
             raise ValueError("Unknown teaching strategy")
-        if self._fixed_receive_teaching_strategy is not None:
-            raise ValueError("Production Receive teaching is fixed to A+B")
         if self._frozen_receive_teaching_policy is not None:
             raise ValueError("Frozen experiments do not switch teaching strategies")
         async with self._lock_registry.session_lock(session_id):
@@ -1360,6 +1358,8 @@ class ChatService:
                 ).first()
                 if session is None:
                     raise SessionNotFoundError(session_id)
+                if self._fixed_receive_teaching_strategy is not None:
+                    raise ValueError("Production Receive teaching is fixed to A+B")
                 if session.interaction_mode != RECEIVE_TEACHING_MODE:
                     raise ValueError("Switch to Receive teaching before changing teaching strategy")
                 if session.teaching_strategy != strategy:

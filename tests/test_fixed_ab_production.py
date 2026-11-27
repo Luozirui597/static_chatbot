@@ -176,6 +176,22 @@ def test_actual_production_service_fixes_old_and_new_sessions_to_ab(
         assert db.get(ChatSession, new_id).teaching_strategy == "ab"
 
 
+def test_actual_production_service_returns_404_for_missing_session(
+    production_client,
+):
+    client, _factory, calls = production_client
+
+    for strategy in ("baseline", "a", "b", "ab"):
+        response = client.patch(
+            "/api/sessions/999999/teaching-strategy",
+            json={"teaching_strategy": strategy},
+        )
+        assert response.status_code == 404, response.text
+        assert response.json()["detail"] == "Session not found"
+    assert calls == []
+    assert client.get("/api/sessions").json() == []
+
+
 def test_actual_production_service_preserves_corrective_and_legacy_chat(
     production_client,
 ):

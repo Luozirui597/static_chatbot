@@ -1489,3 +1489,24 @@ def test_actual_startup_with_verified_schema_preserves_events_and_history(
     _run_actual_main_startup(monkeypatch, engine, url)
     assert _compat_snapshot(path) == first_after
     engine.dispose()
+
+
+def test_actual_startup_rejects_verified_generated_column(tmp_path, monkeypatch):
+    engine, url, path = _current_compat_database(
+        tmp_path, "with-verified-generated.db"
+    )
+    _add_verified_teaching_schema(engine, table=True, version=True)
+    with engine.begin() as conn:
+        conn.exec_driver_sql(
+            "ALTER TABLE verified_teaching_events ADD COLUMN "
+            "derived_statement TEXT GENERATED ALWAYS AS (upper(statement)) VIRTUAL"
+        )
+    before = _compat_snapshot(path)
+
+    assert inspect_session_schema(url) == SCHEMA_UNKNOWN
+    from backend.session_id_migration import SessionSchemaUnknown
+
+    with pytest.raises(SessionSchemaUnknown):
+        _run_actual_main_startup(monkeypatch, engine, url)
+    assert _compat_snapshot(path) == before
+    engine.dispose()

@@ -305,6 +305,14 @@ def _table_shape(conn: sqlite3.Connection, table_name: str) -> _TableShape | Non
     if table_row is None:
         return None
     table_sql = table_row[0] or ""
+    # table_info omits generated columns. Only the retired experiment needs
+    # this stricter signature; all production tables retain the existing check.
+    column_pragma = (
+        "table_xinfo" if table_name == _VERIFIED_TEACHING_TABLE else "table_info"
+    )
+    column_rows = conn.execute(
+        f'PRAGMA {column_pragma}("{table_name}")'
+    ).fetchall()
     columns = {
         str(name): (
             str(type_name).upper(),
@@ -313,9 +321,12 @@ def _table_shape(conn: sqlite3.Connection, table_name: str) -> _TableShape | Non
             int(primary_key),
         )
         for _cid, name, type_name, not_null, default, primary_key
-        in conn.execute(f'PRAGMA table_info("{table_name}")').fetchall()
+        in (row[:6] for row in column_rows)
     }
-    valid = True
+    valid = not (
+        table_name == _VERIFIED_TEACHING_TABLE
+        and any(int(row[6]) != 0 for row in column_rows)
+    )
     uniques: set[tuple[str, ...]] = set()
     indexes = conn.execute(f'PRAGMA index_list("{table_name}")').fetchall()
     for _seq, index_name, unique, _origin, partial in indexes:
