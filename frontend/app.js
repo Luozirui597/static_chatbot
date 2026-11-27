@@ -2392,7 +2392,7 @@
       // Other errors — show if still current
       if (requestId === sessionLoadRequestId &&
           currentSessionId === sessionId) {
-        clearUncertainSendRecovery(sessionId);
+        reconcileUncertainSendHistoryFailure(sessionId);
         renderEmptyChat();
         showStatus(err.message, true);
       }
@@ -2406,12 +2406,16 @@
     // A malformed list must never reach renderMessages or touch
     // sessionLastMessageId.
     if (!isValidMessageList(data, sessionId)) {
-      clearUncertainSendRecovery(sessionId);
+      reconcileUncertainSendHistoryFailure(sessionId);
       sessionLastMessageBoundaryKnown[sessionId] = false;
       renderEmptyChat();
       showStatus("The server returned an invalid response.", true);
       return;
     }
+
+    // Ordinary loads and recovery reads share the same recency boundary.
+    // An older snapshot must not hide a reply or roll back the last ID.
+    if (isSupersededSessionHistory(sessionId, data)) return;
 
     // The request may have started before the recovery token was created.
     // Invalidate again when this newer result actually takes over the view.
@@ -2425,10 +2429,10 @@
         recovery.lastMessageBoundaryKnown,
       );
       if (outcome.status !== "unknown") {
-        // A history load may be the first confirmation, but it is never a
-        // user-initiated send and must not refresh the global session list.
+        // A history load may be the first confirmation.  Recovery rendering
+        // remains target-scoped and never refreshes the global session list.
         await applyUncertainSendOutcome(
-          recovery, outcome, recovery.userMessageId === null, false,
+          recovery, outcome, recovery.userMessageId === null,
         );
         return;
       }
@@ -2980,6 +2984,27 @@
     syncUncertainSendRecoveryControl();
   }
 
+  function reconcileUncertainSendHistoryFailure(sessionId) {
+    const recovery = uncertainSendRecoveryBySession[sessionId];
+    if (recovery === null || recovery === undefined) return;
+    if (recovery.userMessageId === null) {
+      clearUncertainSendRecovery(sessionId);
+      return;
+    }
+    // A failed ordinary history read cannot undo the earlier confirmation
+    // that this user message was saved.  Keep the read-only recovery entry.
+    recovery.phase = "pending";
+    syncUncertainSendRecoveryControl();
+  }
+
+  function isSupersededSessionHistory(sessionId, messages) {
+    if (sessionLastMessageBoundaryKnown[sessionId] !== true) return false;
+    const observedLastId = messages.length > 0
+      ? messages[messages.length - 1].id
+      : 0;
+    return observedLastId < (sessionLastMessageId[sessionId] || 0);
+  }
+
   function clearInitialUncertainSendDraft(recovery) {
     const input = recovery.inputContext;
     if (input === null || currentSessionId !== recovery.sessionId) return;
@@ -3000,10 +3025,22 @@
     sessionLastMessageBoundaryKnown[sessionId] = true;
   }
 
-  async function applyUncertainSendOutcome(
-    recovery, outcome, isInitial, refreshSessionList,
-  ) {
+  async function applyUncertainSendOutcome(recovery, outcome, isInitial) {
     const sessionId = recovery.sessionId;
+    if ((outcome.status === "succeeded" || outcome.status === "user_saved") &&
+        isSupersededSessionHistory(sessionId, outcome.messages)) {
+      // A newer ordinary history or recovery result has already advanced
+      // this session.  Never render or restore an older message boundary.
+      if (outcome.status === "succeeded") {
+        clearUncertainSendRecovery(sessionId);
+      } else {
+        recovery.phase = "pending";
+        recovery.userMessageId = outcome.userMessageId;
+        syncUncertainSendRecoveryControl();
+      }
+      return;
+    }
+
     if (outcome.status === "succeeded") {
       updateUncertainSendHistory(recovery, outcome);
       clearUncertainSendRecovery(sessionId);
@@ -3013,7 +3050,6 @@
         scrollMessagesToBottom();
         clearStatus();
       }
-      if (refreshSessionList) await refreshSessions(true);
       return;
     }
 
@@ -3064,7 +3100,7 @@
     // Newer history, a newer send, or session deletion invalidates this read.
     if (uncertainSendRecoveryBySession[recovery.sessionId] !== recovery ||
         recovery.readGeneration !== readGeneration) return;
-    await applyUncertainSendOutcome(recovery, outcome, isInitial, isInitial);
+    await applyUncertainSendOutcome(recovery, outcome, isInitial);
   }
 
   /** Classify an already validated history without changing any state. */

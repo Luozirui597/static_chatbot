@@ -132,7 +132,8 @@ function buildHarness() {
   const names = [
     "handleSendFailure", "handleUncertainSendOutcome", "inspectUncertainSend",
     "syncUncertainSendRecoveryControl", "invalidateUncertainSendRead",
-    "clearUncertainSendRecovery", "inspectUncertainSendHistory",
+    "clearUncertainSendRecovery", "reconcileUncertainSendHistoryFailure",
+    "isSupersededSessionHistory", "inspectUncertainSendHistory",
     "clearInitialUncertainSendDraft", "updateUncertainSendHistory",
     "applyUncertainSendOutcome", "runUncertainSendRecovery",
     "recheckUncertainSend", "loadMessages", "removeSessionLocally",
@@ -511,6 +512,111 @@ describe("real send-failure recovery handlers", function () {
     assert.equal(h.inputEl.value, "session eight draft");
     assert.equal(h.lastStatus.text, "session eight status");
     assert.equal(h.rendered, visibleMessages);
+    assert.equal(h.postCount, 0);
+  });
+
+  it("history GET failure preserves a confirmed pending recheck and draft", async function () {
+    reset(h, { inputValue: "hello", messages: [
+      { id: 6, role: "user", content: "hello" },
+    ] });
+    await failUncertain(h, 500);
+    const recoveryId = h.uncertainSendRecoveryBySession[7].id;
+    h.inputEl.value = "session seven draft";
+    h.inputEditGeneration += 1;
+    h.fetchMode = "throw";
+
+    await h.loadMessages(7);
+
+    assert.equal(h.uncertainSendRecoveryBySession[7].id, recoveryId);
+    assert.equal(h.uncertainSendRecoveryBySession[7].phase, "pending");
+    assert.equal(h.recheckSendBtn.hidden, false);
+    assert.equal(h.recheckSendBtn.disabled, false);
+    assert.equal(h.inputEl.value, "session seven draft");
+    assert.equal(h.lastStatus.text, "network down");
+    assert.equal(h.postCount, 0);
+  });
+
+  it("invalid history preserves a confirmed pending recheck and draft", async function () {
+    reset(h, { inputValue: "hello", messages: [
+      { id: 6, role: "user", content: "hello" },
+    ] });
+    await failUncertain(h, 500);
+    const recoveryId = h.uncertainSendRecoveryBySession[7].id;
+    h.inputEl.value = "session seven draft";
+    h.inputEditGeneration += 1;
+    h.fetchMessages = async function () { return null; };
+
+    await h.loadMessages(7);
+
+    assert.equal(h.uncertainSendRecoveryBySession[7].id, recoveryId);
+    assert.equal(h.uncertainSendRecoveryBySession[7].phase, "pending");
+    assert.equal(h.recheckSendBtn.hidden, false);
+    assert.equal(h.recheckSendBtn.disabled, false);
+    assert.equal(h.inputEl.value, "session seven draft");
+    assert.equal(h.lastStatus.text, "The server returned an invalid response.");
+    assert.equal(h.postCount, 0);
+  });
+
+  it("an older history snapshot cannot undo a newer recheck success", async function () {
+    reset(h, { inputValue: "hello", messages: [
+      { id: 6, role: "user", content: "hello" },
+    ] });
+    await failUncertain(h, 500);
+    const recoveryId = h.uncertainSendRecoveryBySession[7].id;
+    const renderRecoveredMessages = h.renderMessages;
+    h.renderMessages = function (messages) {
+      renderRecoveredMessages(messages);
+      h.sessionLastMessageId[7] = messages[messages.length - 1].id;
+      h.sessionLastMessageBoundaryKnown[7] = true;
+    };
+    h.fetchMode = "defer";
+
+    const oldHistoryLoad = h.loadMessages(7);
+    const recheck = h.recheckUncertainSend(7, recoveryId);
+    const recovered = [
+      { id: 6, role: "user", content: "hello" },
+      { id: 7, role: "assistant", content: "late answer" },
+    ];
+    h.deferredResolves[1](recovered);
+    await recheck;
+    assert.equal(h.rendered, recovered);
+    assert.equal(h.sessionLastMessageId[7], 7);
+
+    h.deferredResolves[0]([{ id: 6, role: "user", content: "hello" }]);
+    await oldHistoryLoad;
+
+    assert.equal(h.rendered, recovered);
+    assert.equal(h.sessionLastMessageId[7], 7);
+    assert.equal(h.sessionLastMessageBoundaryKnown[7], true);
+    assert.equal(h.lastStatus, null);
+    assert.equal(h.recheckSendBtn.hidden, true);
+    assert.equal(h.postCount, 0);
+  });
+
+  it("initial recovery success in another session never refreshes the session list", async function () {
+    reset(h, { inputValue: "hello", fetchMode: "defer" });
+    const initialRecovery = failUncertain(h, 500);
+    h.currentSessionId = 8;
+    h.inputEl.value = "session eight draft";
+    h.lastStatus = { text: "session eight status", isError: false };
+    h.rendered = [{ id: 30, role: "assistant", content: "session eight" }];
+    const visibleMessages = h.rendered;
+    h.refreshSessions = async function () {
+      throw new Error("initial recovery must not refresh the global session list");
+    };
+
+    h.deferredResolve([
+      { id: 6, role: "user", content: "hello" },
+      { id: 7, role: "assistant", content: "session seven answer" },
+    ]);
+    await initialRecovery;
+
+    assert.equal(h.inputEl.value, "session eight draft");
+    assert.equal(h.lastStatus.text, "session eight status");
+    assert.equal(h.rendered, visibleMessages);
+    assert.equal(h.uncertainSendRecoveryBySession[7], undefined);
+    assert.equal(h.sessionLastMessageId[7], 7);
+    assert.equal(h.fetchCount, 1);
     assert.equal(h.postCount, 0);
   });
 
