@@ -1,7 +1,7 @@
 "use strict";
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const {createTeachingStrategySwitchController, isValidTeachingStrategy, resolveTeachingStrategy} = require("../frontend/teaching-strategy.js");
+const {createTeachingStrategyControl, createTeachingStrategySwitchController, isValidTeachingStrategy, resolveTeachingStrategy} = require("../frontend/teaching-strategy.js");
 function session(strategy, id=1) { return {id, teaching_strategy:strategy, interaction_mode:"receive_teaching"}; }
 function valid(value) { return !!value && Number.isInteger(value.id); }
 test("strict strategies and legacy default", () => {
@@ -38,3 +38,63 @@ test("server state is authoritative when requested strategy was not applied", as
   const c=createTeachingStrategySwitchController({validateSession:valid,patchSwitch:async()=>({session:session("b")}),fetchSession:async()=>session("b")});
   assert.equal((await c.apply(1,"ab")).session.teaching_strategy,"b");
 });
+
+test("fixed A+B hides the selector but keeps its badge visible", async (t) => {
+  const previousDocument = global.document;
+  global.document = {createElement: () => makeElement()};
+  t.after(() => {
+    if (previousDocument === undefined) delete global.document;
+    else global.document = previousDocument;
+  });
+
+  const elements = {
+    bar: makeElement(), select: makeElement(), apply: makeElement(),
+    status: makeElement(), badge: makeElement(),
+  };
+  let current = session("ab");
+  current.teaching_strategy_switchable = false;
+  let patches = 0;
+  const control = createTeachingStrategyControl({
+    ...elements,
+    getSession: () => current,
+    getBusy: () => false,
+    setBusy: () => {}, setUncertain: () => {}, onSession: () => {},
+    patchSwitch: async () => { patches++; throw Error("must not patch"); },
+    fetchSession: async () => current,
+    validateSession: valid,
+  });
+
+  control.render();
+  assert.equal(elements.bar.hidden,true);
+  assert.equal(elements.badge.hidden,false);
+  assert.equal(elements.badge.textContent,"A+B — Inference and questions");
+  await elements.apply.listeners.click();
+  assert.equal(patches,0);
+
+  current = session("b");
+  current.teaching_strategy_switchable = true;
+  control.render();
+  assert.equal(elements.bar.hidden,false);
+  assert.equal(elements.badge.hidden,false);
+  assert.equal(elements.badge.textContent,"B — Ask for teaching");
+
+  current.interaction_mode = "corrective";
+  current.teaching_strategy_switchable = false;
+  control.render();
+  assert.equal(elements.bar.hidden,true);
+  assert.equal(elements.badge.hidden,true);
+
+  current = null;
+  control.render();
+  assert.equal(elements.bar.hidden,true);
+  assert.equal(elements.badge.hidden,true);
+});
+
+function makeElement() {
+  return {
+    hidden: false, textContent: "", value: "", disabled: false,
+    listeners: Object.create(null),
+    appendChild: function () {},
+    addEventListener: function (name, listener) { this.listeners[name] = listener; },
+  };
+}

@@ -268,6 +268,7 @@ chat_service = ChatService(
     lock_registry=_session_locks,
     programmatic_history=programmatic_history_service,
     general_history=general_history_service,
+    fixed_receive_teaching_strategy="ab",
 )
 history_review_service = HistoryReviewService(
     profiles=_profiles,

@@ -66,7 +66,7 @@ function createTeachingStrategyControl(options) {
     bar.hidden = !session || session.interaction_mode !== "receive_teaching" ||
       session.teaching_strategy_switchable === false;
     if (options.badge) {
-      options.badge.hidden = bar.hidden;
+      options.badge.hidden = !session || session.interaction_mode !== "receive_teaching";
       options.badge.textContent = session && uncertain[session.id]
         ? "Strategy uncertain" : (session ? teachingStrategyLabel(resolveTeachingStrategy(session.teaching_strategy)) : "");
     }
@@ -115,5 +115,7 @@ function createTeachingStrategyControl(options) {
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {TEACHING_STRATEGIES: TEACHING_STRATEGIES,
     isValidTeachingStrategy: isValidTeachingStrategy, resolveTeachingStrategy: resolveTeachingStrategy,
-    teachingStrategyLabel: teachingStrategyLabel, createTeachingStrategySwitchController: createTeachingStrategySwitchController};
+    teachingStrategyLabel: teachingStrategyLabel,
+    createTeachingStrategySwitchController: createTeachingStrategySwitchController,
+    createTeachingStrategyControl: createTeachingStrategyControl};
 }

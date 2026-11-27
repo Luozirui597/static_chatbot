@@ -1,7 +1,7 @@
 # Teachable Agent
 
 Teachable Agent is a local chat app for learning by teaching. Teach an agent
-in a conversation, try different teaching strategies, or review what you
+in a conversation using the fixed A+B teaching strategy, or review what you
 previously taught it. The app uses FastAPI, SQLite, and a plain HTML, CSS, and
 JavaScript frontend.
 
@@ -13,10 +13,16 @@ was verified on Apple Silicon with Python 3.13.3.
 ```bash
 git clone --branch feature/teachable-agent --single-branch https://github.com/Luozirui597/static_chatbot.git
 cd static_chatbot
+git checkout <release-commit-sha>
+git rev-parse HEAD
 python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
 cp .env.example .env
 ```
+
+For a class trial, replace `<release-commit-sha>` with the full commit supplied
+by the release owner. The output of `git rev-parse HEAD` must match it exactly;
+the branch name alone does not confirm the trial version.
 
 Start the web app from the repository root.
 
@@ -26,8 +32,11 @@ Start the web app from the repository root.
 
 Open [the web app](http://127.0.0.1:8000), create a chat, and send a message.
 The default `LLM_MODE=fake` gives a simulated reply without a model download
-or API key. The app creates `data/chatbot.db` on first startup and saves
-conversations across restarts. Press Ctrl+C in the terminal to stop the app.
+or API key. Use it only to validate installation, startup, message saving, and
+history reload after restart. It cannot validate real-model A+B compliance,
+focused follow-up questions, `[inferred]`, or relation inference. The app
+creates `data/chatbot.db` on first startup and saves conversations across
+restarts. Press Ctrl+C in the terminal to stop the app.
 
 ## Using the chat
 
@@ -35,11 +44,12 @@ conversations across restarts. Press Ctrl+C in the terminal to stop the app.
   this chat** and **Apply** to change the model of an existing conversation.
 - **Interaction mode for this chat** defaults to **Receive teaching**.
   **Corrective** changes how the agent handles future messages.
-- **Teaching strategy for this chat** is available in **Receive teaching**.
-  Select a strategy and click **Apply**. **Standard** uses the default
-  teaching behavior. **A** can apply one taught rule, **B** can ask a
-  focused teaching question without inferring, and **A+B** can do both
-  within those limits. The choice is saved per conversation.
+- **Receive teaching is fixed to A+B** in this release. The badge shows
+  **A+B — Inference and questions**; there is no strategy selector or
+  configuration setting for restoring Standard, A, or independent B. A+B may
+  apply one explicitly taught rule once or ask one focused question about a
+  missing teaching item. New Receive turns record the actual `ab` snapshot.
+  Older sessions and messages keep their saved settings and snapshots.
 - To start **History Review**, switch from **Receive teaching** to
   **Corrective** after teaching the agent, click **Review previous teaching**
   when offered, and confirm. The review uses the teaching history captured
@@ -55,7 +65,9 @@ helps the agent use earlier teaching while replying in Receive teaching.
 ### Real mode
 
 To use an OpenAI-compatible remote API, edit the `.env` you copied during
-setup. Replace the placeholders with your own provider settings.
+setup. For a class trial, use the provider base URL and exact model name
+specified by the release owner, and keep the previously verified release
+commit checked out.
 
 ```dotenv
 LLM_MODE=real

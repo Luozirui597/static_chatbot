@@ -51,8 +51,17 @@ question about missing teaching and leaves inference out. A+B permits one
 taught-rule application and at most one focused teaching request. Questions
 ask for missing teaching and avoid asking the teacher to supply the target
 answer. These behaviors are prompt contracts, and compliance is evaluated
-on model outputs. The chosen setting persists per session and is restored
-when switching back to Receive teaching.
+on model outputs.
+
+The production `backend.main` service fixes Receive teaching to `ab`. New
+sessions store `ab`; later Receive turns in older sessions also use `ab`
+without rewriting their saved session setting. Session responses expose the
+effective `ab` strategy with `teaching_strategy_switchable=false`, and the
+production strategy-switch endpoint rejects every valid strategy value.
+New Receive messages record the actual `ab` snapshot. Existing message
+snapshots remain unchanged. Standard, A, and independent B remain available
+only to separately constructed experiment services; there is no production
+environment setting that restores strategy selection.
 
 ## History Review
 
@@ -84,10 +93,11 @@ Run the app and open [Swagger UI](http://127.0.0.1:8000/docs) for routes and
 schemas. The chat page uses `/api/sessions` and its child routes. The legacy
 `POST /api/chat` route provides stateless chat for existing clients.
 
-- `PATCH /api/sessions/{session_id}/teaching-strategy` accepts, for example,
-  `{"teaching_strategy":"ab"}`. Session responses expose the selected
-  strategy and whether it can be changed. Messages expose a nullable
-  `teaching_strategy_snapshot`.
+- The production `PATCH /api/sessions/{session_id}/teaching-strategy` route
+  returns `409` for every valid strategy value, including `ab`. Session
+  responses expose effective `ab` and `teaching_strategy_switchable=false`.
+  Messages expose a nullable `teaching_strategy_snapshot`; old values remain
+  readable and new Receive turns store `ab`.
 - `GET /api/sessions/{session_id}/mode-switch-events` lists switches in both
   directions. Events with a `null` reviewable count are ineligible.
 - `POST /api/sessions/{session_id}/history-reviews` returns `201` for a new
@@ -103,9 +113,13 @@ schemas. The chat page uses `/api/sessions` and its child routes. The legacy
 variables set before startup take precedence over `.env`. Restart the
 backend after changing configuration.
 
-- `LLM_MODE=fake` is the default. For `real`, configure `LLM_API_KEY`,
-  `LLM_API_BASE_URL`, and `LLM_MODEL`. Optional reasoning effort is `none`,
-  `low`, `medium`, or `high`, depending on provider support.
+- `LLM_MODE=fake` is the default. It validates installation, startup, message
+  persistence, and history reload only; it cannot validate real-model A+B
+  compliance, focused questions, `[inferred]`, or relation inference. For
+  `real`, configure `LLM_API_KEY`, `LLM_API_BASE_URL`, and `LLM_MODEL`.
+  Optional reasoning effort is `none`, `low`, `medium`, or `high`, depending
+  on provider support. A real-model trial must record and use the specified
+  full release commit and model name.
 - The default profile id is `default`. Setting `LOCAL_LLM_ENABLED=true`
   adds the separate `local` profile using `LOCAL_LLM_*` settings. The
   backend uses the session's selected profile without automatic fallback.

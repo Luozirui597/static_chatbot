@@ -430,6 +430,7 @@ class ChatService:
         programmatic_history: ProgrammaticHistoryService | None = None,
         general_history: GeneralHistoryService | None = None,
         frozen_receive_teaching_policy: FrozenReceiveTeachingPolicy | None = None,
+        fixed_receive_teaching_strategy: str | None = None,
     ) -> None:
         if llm_client is not None and profiles is not None:
             raise ValueError(
@@ -439,6 +440,13 @@ class ChatService:
             raise ValueError(
                 "Either llm_client or profiles must be provided"
             )
+        if fixed_receive_teaching_strategy not in (None, "ab"):
+            raise ValueError("Production Receive teaching can only be fixed to A+B")
+        if (
+            fixed_receive_teaching_strategy is not None
+            and frozen_receive_teaching_policy is not None
+        ):
+            raise ValueError("Fixed production strategy and frozen experiments are exclusive")
         if frozen_receive_teaching_policy is not None:
             if not isinstance(frozen_receive_teaching_policy, FrozenReceiveTeachingPolicy):
                 raise TypeError("Expected FrozenReceiveTeachingPolicy")
@@ -456,6 +464,7 @@ class ChatService:
         self._programmatic_history = programmatic_history
         self._general_history = general_history
         self._frozen_receive_teaching_policy = frozen_receive_teaching_policy
+        self._fixed_receive_teaching_strategy = fixed_receive_teaching_strategy
 
     # -- helpers ------------------------------------------------------------
 
@@ -473,9 +482,13 @@ class ChatService:
             "id": session.id,
             "title": session.title,
             "interaction_mode": session.interaction_mode,
-            "teaching_strategy": session.teaching_strategy,
+            "teaching_strategy": (
+                self._fixed_receive_teaching_strategy
+                or session.teaching_strategy
+            ),
             "teaching_strategy_switchable": (
-                self._frozen_receive_teaching_policy is None
+                self._fixed_receive_teaching_strategy is None
+                and self._frozen_receive_teaching_policy is None
                 and session.interaction_mode == RECEIVE_TEACHING_MODE
             ),
             "created_at": session.created_at,
@@ -550,6 +563,8 @@ class ChatService:
             llm_profile_id=profile.id,
             llm_model_snapshot=profile.model,
         )
+        if self._fixed_receive_teaching_strategy is not None:
+            session.teaching_strategy = self._fixed_receive_teaching_strategy
         db.add(session)
         try:
             db.commit()
@@ -674,7 +689,8 @@ class ChatService:
                 else None
             )
             effective_teaching_strategy = (
-                chat_session.teaching_strategy
+                self._fixed_receive_teaching_strategy
+                or chat_session.teaching_strategy
                 if interaction_mode == RECEIVE_TEACHING_MODE and frozen_policy is None
                 else "baseline"
             )
@@ -1332,6 +1348,8 @@ class ChatService:
     async def switch_teaching_strategy(self, session_id: int, strategy: str, db: Session) -> ChatSession:
         if not is_valid_teaching_strategy(strategy):
             raise ValueError("Unknown teaching strategy")
+        if self._fixed_receive_teaching_strategy is not None:
+            raise ValueError("Production Receive teaching is fixed to A+B")
         if self._frozen_receive_teaching_policy is not None:
             raise ValueError("Frozen experiments do not switch teaching strategies")
         async with self._lock_registry.session_lock(session_id):

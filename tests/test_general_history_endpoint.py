@@ -68,8 +68,10 @@ class CapturingGeneralService(GeneralHistoryService):
     def __init__(self, settings):
         super().__init__(settings)
         self.last_result = None
+        self.last_kwargs = None
 
     async def run(self, db, **kwargs):
+        self.last_kwargs = dict(kwargs)
         result = await super().run(db, **kwargs)
         self.last_result = result
         return result
@@ -138,7 +140,8 @@ def _decision(need, query="", ids=(), reason="missing_fact"):
 
 def _install(factory, model, *, general=True, fixed=False,
              profile_id="default", profile_model="model-x",
-             settings_profile_id="default", settings_model="model-x"):
+             settings_profile_id="default", settings_model="model-x",
+             fixed_receive_strategy=None):
     global _previous_chat_service
     if _previous_chat_service is None:
         _previous_chat_service = main_module.chat_service
@@ -166,6 +169,7 @@ def _install(factory, model, *, general=True, fixed=False,
         profiles=LLMProfileRegistry([profile]),
         programmatic_history=fixed_service,
         general_history=general_service,
+        fixed_receive_teaching_strategy=fixed_receive_strategy,
     )
 
     def override_db():
@@ -3395,6 +3399,72 @@ def test_production_strategy_survives_all_history_final_paths(tmp_path, strategy
         assert system.startswith(get_teaching_prompt(strategy, history=(route != "clarify")).rstrip())
         assert system.rstrip().endswith(LANGUAGE_INSTRUCTIONS["en"])
         assert system.count(LANGUAGE_INSTRUCTIONS["en"]) == 1
+    finally:
+        _clear()
+        main_module.chat_service = original
+        engine.dispose()
+
+
+@pytest.mark.parametrize("route", ["fixed", "general", "clarify"])
+def test_fixed_ab_overrides_old_b_setting_on_all_history_final_paths(
+    tmp_path, route
+):
+    from backend.teaching_strategies import (
+        get_teaching_prompt,
+        get_teaching_prompt_version,
+    )
+
+    engine, factory, _ = _db_factory(tmp_path)
+    question = {
+        "fixed": "Does Kestrel link to Lumen?",
+        "general": "What is the Foobar protocol?",
+        "clarify": "What was the original wording of that rule?",
+    }[route]
+    session_id, _ = _seed(
+        factory,
+        [
+            "I teach you this fact: Kestrel links to Lumen.",
+            "The Foobar protocol uses a blue timer.",
+        ],
+        _visible_filler(20),
+        question=question,
+    )
+    with factory() as db:
+        db.get(ChatSession, session_id).teaching_strategy = "b"
+        db.commit()
+    responses = (
+        ["Which rule are you referring to?"]
+        if route == "clarify"
+        else ["The requested teaching is available."]
+    )
+    if route == "general":
+        responses.insert(0, _decision(True, "Foobar protocol"))
+    model = ScriptedModel(responses)
+    original = main_module.chat_service
+    general_service = _install(
+        factory,
+        model,
+        fixed=(route == "fixed"),
+        fixed_receive_strategy="ab",
+    )
+    try:
+        with TestClient(app) as client:
+            response = _post(client, session_id, question)
+        assert response.status_code == 200, response.text
+        version_route = "clarify" if route == "clarify" else "history"
+        expected = get_teaching_prompt_version("ab", version_route) + "+l1-en"
+        for role in ["user", "assistant"]:
+            row = response.json()[role + "_message"]
+            assert row["prompt_version_snapshot"] == expected
+            assert row["teaching_strategy_snapshot"] == "ab"
+        system = model.calls[-1][0][0]["content"]
+        assert system.startswith(
+            get_teaching_prompt("ab", history=(route != "clarify")).rstrip()
+        )
+        if route == "general":
+            assert general_service.last_kwargs["teaching_strategy"] == "ab"
+        with factory() as db:
+            assert db.get(ChatSession, session_id).teaching_strategy == "b"
     finally:
         _clear()
         main_module.chat_service = original
