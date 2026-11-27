@@ -140,6 +140,7 @@
 
   const messagesEl = document.getElementById("messages");
   const statusEl = document.getElementById("status");
+  const recheckSendBtn = document.getElementById("recheckSendButton");
   const inputEl = document.getElementById("messageInput");
   const sendBtn = document.getElementById("sendButton");
 
@@ -156,6 +157,10 @@
   let sessionLoadRequestId = 0;  // race-condition guard for message loads
   let sessionLastMessageId = {}; // sessionId -> int (last known message id)
   let sessionLastMessageBoundaryKnown = {}; // sessionId -> bool
+  let inputEditGeneration = 0;   // detects edit-then-retype of the same text
+  let uncertainSendRecoveryGeneration = 0;
+  const uncertainSendRecoveryBySession = Object.create(null);
+  const UNCERTAIN_REPLY_PENDING_TEXT = "消息已保存，回复状态尚未确定";
 
   // Model selector state
   let profiles = [];               // raw profile list from the server
@@ -2316,6 +2321,7 @@
    */
   function removeSessionLocally(sessionId) {
     clearReviewSessionState(sessionId);
+    invalidateUncertainSendRecovery(sessionId);
     sessions = sessions.filter(function (s) { return s.id !== sessionId; });
     delete sessionLastMessageId[sessionId];
     delete sessionLastMessageBoundaryKnown[sessionId];
@@ -2363,6 +2369,8 @@
   async function loadMessages(sessionId) {
     sessionLoadRequestId++;
     const requestId = sessionLoadRequestId;
+    // This authoritative history load supersedes older recovery reads.
+    invalidateUncertainSendRecovery(sessionId);
 
     clearMessages();
     showStatus("Loading...", false);
@@ -2382,6 +2390,7 @@
       // Other errors — show if still current
       if (requestId === sessionLoadRequestId &&
           currentSessionId === sessionId) {
+        invalidateUncertainSendRecovery(sessionId);
         renderEmptyChat();
         showStatus(err.message, true);
       }
@@ -2395,12 +2404,16 @@
     // A malformed list must never reach renderMessages or touch
     // sessionLastMessageId.
     if (!isValidMessageList(data, sessionId)) {
+      invalidateUncertainSendRecovery(sessionId);
       sessionLastMessageBoundaryKnown[sessionId] = false;
       renderEmptyChat();
       showStatus("The server returned an invalid response.", true);
       return;
     }
 
+    // The request may have started before the recovery token was created.
+    // Invalidate again when this newer result actually takes over the view.
+    invalidateUncertainSendRecovery(sessionId);
     setHistoryState(sessionId, data.length > 0);
     if (data.length === 0) {
       sessionLastMessageId[sessionId] = 0;
@@ -2828,7 +2841,13 @@
     const lastMessageIdBeforeSend = sessionLastMessageId[sendingSessionId] || 0;
     const lastMessageBoundaryKnown =
       sessionLastMessageBoundaryKnown[sendingSessionId] === true;
+    const sendInputContext = {
+      value: inputEl.value,
+      generation: inputEditGeneration,
+    };
 
+    // A newer send supersedes any pending recovery for this session.
+    invalidateUncertainSendRecovery(sendingSessionId);
     setSendingState(true);
     showStatus("Generating...", false);
 
@@ -2842,18 +2861,24 @@
       if (!isValidSendMessageResponse(data, sendingSessionId)) {
         await handleUncertainSendOutcome(
           sendingSessionId, text, lastMessageIdBeforeSend,
-          lastMessageBoundaryKnown,
+          lastMessageBoundaryKnown, sendInputContext,
         );
         return;
       }
+
+      // A valid send result is newer than any outstanding recovery read.
+      invalidateUncertainSendRecovery(sendingSessionId);
 
       // --- Success --------------------------------------------------
       // Only mutate the visible conversation while that conversation is
       // still selected.  Background save-state still advances below.
       if (currentSessionId === sendingSessionId) {
         clearStatus();
-        inputEl.value = "";
-        inputEl.style.height = "";
+        if (inputEl.value === sendInputContext.value &&
+            inputEditGeneration === sendInputContext.generation) {
+          inputEl.value = "";
+          inputEl.style.height = "";
+        }
         appendMessage(data.user_message.role, data.user_message.content);
         appendMessage(data.assistant_message.role, data.assistant_message.content);
         scrollMessagesToBottom();
@@ -2872,7 +2897,7 @@
     } catch (err) {
       await handleSendFailure(
         err, sendingSessionId, text, lastMessageIdBeforeSend,
-        lastMessageBoundaryKnown,
+        lastMessageBoundaryKnown, sendInputContext,
       );
       return;
     } finally {
@@ -2880,17 +2905,110 @@
     }
   }
 
+  function syncUncertainSendRecoveryControl() {
+    const recovery = currentSessionId === null
+      ? null
+      : uncertainSendRecoveryBySession[currentSessionId];
+    const visible = recovery !== null && recovery !== undefined &&
+      (recovery.phase === "pending" || recovery.phase === "rechecking");
+    recheckSendBtn.hidden = !visible;
+    recheckSendBtn.disabled = !visible || recovery.phase === "rechecking";
+    recheckSendBtn.textContent = visible && recovery.phase === "rechecking"
+      ? "检查中…"
+      : "重新检查";
+  }
+
+  function invalidateUncertainSendRecovery(sessionId) {
+    delete uncertainSendRecoveryBySession[sessionId];
+    syncUncertainSendRecoveryControl();
+  }
+
+  function clearInitialUncertainSendDraft(recovery) {
+    const input = recovery.inputContext;
+    if (input === null || currentSessionId !== recovery.sessionId) return;
+    if (inputEl.value !== input.value ||
+        inputEditGeneration !== input.generation) return;
+    inputEl.value = "";
+    inputEl.style.height = "";
+  }
+
+  function updateUncertainSendHistory(recovery, outcome) {
+    const sessionId = recovery.sessionId;
+    setHistoryState(sessionId, true);
+    const observedLastId = outcome.observedLastMessageId ||
+      outcome.userMessageId || outcome.lastMessageId || 0;
+    if (observedLastId > (sessionLastMessageId[sessionId] || 0)) {
+      sessionLastMessageId[sessionId] = observedLastId;
+    }
+    sessionLastMessageBoundaryKnown[sessionId] = true;
+  }
+
+  async function applyUncertainSendOutcome(recovery, outcome, isInitial) {
+    const sessionId = recovery.sessionId;
+    if (outcome.status === "succeeded") {
+      updateUncertainSendHistory(recovery, outcome);
+      invalidateUncertainSendRecovery(sessionId);
+      if (isInitial) clearInitialUncertainSendDraft(recovery);
+      if (currentSessionId === sessionId) {
+        renderMessages(outcome.messages);
+        scrollMessagesToBottom();
+        clearStatus();
+      }
+      await refreshSessions(true);
+      return;
+    }
+
+    if (outcome.status === "user_saved") {
+      recovery.phase = "pending";
+      recovery.userMessageId = outcome.userMessageId;
+      updateUncertainSendHistory(recovery, outcome);
+      // Only the first confirmation may clear an untouched original draft.
+      if (isInitial) clearInitialUncertainSendDraft(recovery);
+      if (currentSessionId === sessionId) {
+        if (outcome.messages.length === 0) {
+          renderEmptyChat();
+        } else {
+          renderMessages(outcome.messages);
+        }
+        showStatus(UNCERTAIN_REPLY_PENDING_TEXT, true);
+      }
+      syncUncertainSendRecoveryControl();
+      return;
+    }
+
+    // A failed or ambiguous recheck stays pending and never touches input.
+    if (isInitial) {
+      invalidateUncertainSendRecovery(sessionId);
+      if (currentSessionId === sessionId) {
+        showStatus(
+          "Request status is uncertain. Review the conversation before resending.",
+          true,
+        );
+      }
+      return;
+    }
+    recovery.phase = "pending";
+    if (currentSessionId === sessionId) {
+      showStatus(UNCERTAIN_REPLY_PENDING_TEXT, true);
+    }
+    syncUncertainSendRecoveryControl();
+  }
+
+  async function runUncertainSendRecovery(recovery, isInitial) {
+    const outcome = await inspectUncertainSend(
+      recovery.sessionId,
+      recovery.originalText,
+      recovery.lastMessageIdBeforeSend,
+      recovery.lastMessageBoundaryKnown,
+    );
+    // Newer history, a newer send, or session deletion invalidates the token.
+    if (uncertainSendRecoveryBySession[recovery.sessionId] !== recovery) return;
+    await applyUncertainSendOutcome(recovery, outcome, isInitial);
+  }
+
   /**
    * Re-fetch the messages for a session and analyse what actually
-   * happened to an uncertain send.
-   *
-   * Pure analysis: no DOM, no status text, no input clearing, no
-   * sessionLastMessageId writes, no refreshSessions call.
-   *
-   * @returns {{status: string}} One of:
-   *   {status: "succeeded", messages, lastMessageId}
-   *   {status: "user_saved", messages, userMessageId}
-   *   {status: "unknown"}
+   * happened to an uncertain send.  No DOM or input state is changed here.
    */
   async function inspectUncertainSend(
     sendingSessionId,
@@ -2925,8 +3043,6 @@
     }
 
     if (result.hasAssistant) {
-      // The list is validated and strictly increasing, so the last
-      // element carries the highest known message id.
       return {
         status: "succeeded",
         messages: msgs,
@@ -2945,83 +3061,35 @@
     };
   }
 
-  /**
-   * Apply the outcome of an uncertain send to the UI.  Shared by
-   * network errors (status 0) and malformed 2xx send responses — one
-   * recovery implementation, no duplicated logic.
-   *
-   * - succeeded  → render history on the sending session, clear the
-   *                (now saved) draft, update the last id, refresh.
-   * - user_saved → clear the saved draft, update the user id, show
-   *                the saved-but-unanswered state.
-   * - unknown    → keep the draft and show an uncertain warning;
-   *                never assume success or failure.
-   *
-   * Rendering still guards on ``currentSessionId === sendingSessionId``
-   * because switching sessions is allowed during a send.
-   */
   async function handleUncertainSendOutcome(
     sendingSessionId,
     originalText,
     lastMessageIdBeforeSend,
     lastMessageBoundaryKnown,
+    inputContext,
   ) {
-    const outcome = await inspectUncertainSend(
-      sendingSessionId, originalText, lastMessageIdBeforeSend,
-      lastMessageBoundaryKnown,
-    );
+    const recovery = {
+      id: ++uncertainSendRecoveryGeneration,
+      sessionId: sendingSessionId,
+      originalText: originalText,
+      lastMessageIdBeforeSend: lastMessageIdBeforeSend,
+      lastMessageBoundaryKnown: lastMessageBoundaryKnown,
+      inputContext: inputContext || null,
+      phase: "inspecting",
+      userMessageId: null,
+    };
+    uncertainSendRecoveryBySession[sendingSessionId] = recovery;
+    syncUncertainSendRecoveryControl();
+    await runUncertainSendRecovery(recovery, true);
+  }
 
-    if (outcome.status === "succeeded") {
-      setHistoryState(sendingSessionId, true);
-      if (currentSessionId === sendingSessionId) {
-        renderMessages(outcome.messages);
-        scrollMessagesToBottom();
-        clearStatus();
-        inputEl.value = "";
-        inputEl.style.height = "";
-      }
-      var nextLastId = outcome.observedLastMessageId ||
-        outcome.lastMessageId || 0;
-      if (nextLastId > (sessionLastMessageId[sendingSessionId] || 0)) {
-        sessionLastMessageId[sendingSessionId] = nextLastId;
-      }
-      sessionLastMessageBoundaryKnown[sendingSessionId] = true;
-      await refreshSessions(true);
-      return;
-    }
-
-    if (outcome.status === "user_saved") {
-      setHistoryState(sendingSessionId, true);
-      var observedLastId = outcome.observedLastMessageId ||
-        outcome.userMessageId;
-      if (observedLastId > (sessionLastMessageId[sendingSessionId] || 0)) {
-        sessionLastMessageId[sendingSessionId] = observedLastId;
-      }
-      sessionLastMessageBoundaryKnown[sendingSessionId] = true;
-      if (currentSessionId === sendingSessionId) {
-        inputEl.value = "";
-        inputEl.style.height = "";
-        showStatus(
-          "Your message was saved, but the assistant could not respond.",
-          true,
-        );
-        // outcome.messages was already validated by
-        // inspectUncertainSend — no second network request.
-        if (outcome.messages.length === 0) {
-          renderEmptyChat();
-        } else {
-          renderMessages(outcome.messages);
-        }
-      }
-      return;
-    }
-
-    // unknown — keep the draft; never append, never update the last
-    // id, never claim the request failed.
-    showStatus(
-      "Request status is uncertain. Review the conversation before resending.",
-      true,
-    );
+  async function recheckUncertainSend(sessionId, recoveryId) {
+    const recovery = uncertainSendRecoveryBySession[sessionId];
+    if (recovery === null || recovery === undefined ||
+        recovery.id !== recoveryId || recovery.phase !== "pending") return;
+    recovery.phase = "rechecking";
+    syncUncertainSendRecoveryControl();
+    await runUncertainSendRecovery(recovery, false);
   }
 
   /**
@@ -3050,8 +3118,12 @@
     originalText,
     lastMessageIdBeforeSend,
     lastMessageBoundaryKnown,
+    inputContext,
   ) {
     const errStatus = (err instanceof ApiError) ? err.status : 0;
+    if (errStatus !== 0 && errStatus < 500) {
+      invalidateUncertainSendRecovery(sendingSessionId);
+    }
 
     // --- 409/503: model compatibility — early branch --------------------
     if (errStatus === 409 || errStatus === 503) {
@@ -3084,7 +3156,7 @@
       // claiming the message was not saved.
       await handleUncertainSendOutcome(
         sendingSessionId, originalText, lastMessageIdBeforeSend,
-        lastMessageBoundaryKnown,
+        lastMessageBoundaryKnown, inputContext,
       );
       return;
     }
@@ -3821,6 +3893,15 @@
     sendMessage(text);
   });
 
+  // Recovery is read-only: this button never enters sendMessage().
+  recheckSendBtn.addEventListener("click", function () {
+    if (currentSessionId === null) return;
+    const recovery = uncertainSendRecoveryBySession[currentSessionId];
+    if (recovery !== null && recovery !== undefined) {
+      recheckUncertainSend(currentSessionId, recovery.id);
+    }
+  });
+
   // Textarea: Enter to send, Shift+Enter for newline
   inputEl.addEventListener("keydown", function (event) {
     if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
@@ -3831,6 +3912,7 @@
 
   // Auto-resize textarea (clamped at CSS max-height)
   inputEl.addEventListener("input", function () {
+    inputEditGeneration++;
     inputEl.style.height = "";
     inputEl.style.height = Math.min(inputEl.scrollHeight, 150) + "px";
   });

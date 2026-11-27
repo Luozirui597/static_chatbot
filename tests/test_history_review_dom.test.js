@@ -197,12 +197,24 @@ describe("history review DOM contract", function () {
     assert.equal(
       indexHtml.includes('style.css?v=20261031-math1'), true);
     assert.equal(
-      indexHtml.includes('app.js?v=20261105-strategy1'), true);
+      indexHtml.includes('app.js?v=20261127-send-recovery1'), true);
     // app.js depends on the confirmer's setTitle support, so the module
     // that carries it must be cache-busted too.
     assert.equal(
       indexHtml.includes(
         'session-profile-switch.js?v=20260914-history-review3'), true);
+  });
+
+  it("keeps the send recheck button outside the status text element", function () {
+    const status = indexHtml.indexOf('id="status"');
+    const statusClose = indexHtml.indexOf('</div>', status);
+    const recheck = indexHtml.indexOf('id="recheckSendButton"');
+    assert.equal(status > -1, true);
+    assert.equal(statusClose > status, true);
+    assert.equal(recheck > statusClose, true);
+    const snippet = indexHtml.slice(recheck, recheck + 180);
+    assert.equal(snippet.includes('type="button"'), true);
+    assert.equal(snippet.includes('hidden'), true);
   });
 
   it("groups the review selector with its label", function () {
