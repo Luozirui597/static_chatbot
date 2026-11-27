@@ -197,7 +197,7 @@ describe("history review DOM contract", function () {
     assert.equal(
       indexHtml.includes('style.css?v=20261031-math1'), true);
     assert.equal(
-      indexHtml.includes('app.js?v=20261127-send-recovery1'), true);
+      indexHtml.includes('app.js?v=20261127-send-recovery2'), true);
     // app.js depends on the confirmer's setTitle support, so the module
     // that carries it must be cache-busted too.
     assert.equal(

@@ -1723,6 +1723,7 @@
   function syncCurrentSessionUI() {
     renderCurrentSessionMeta();
     updateControlStates();
+    syncUncertainSendRecoveryControl();
   }
 
   /** Set the mode draft from a session without rebuilding options. */
@@ -2321,7 +2322,7 @@
    */
   function removeSessionLocally(sessionId) {
     clearReviewSessionState(sessionId);
-    invalidateUncertainSendRecovery(sessionId);
+    clearUncertainSendRecovery(sessionId);
     sessions = sessions.filter(function (s) { return s.id !== sessionId; });
     delete sessionLastMessageId[sessionId];
     delete sessionLastMessageBoundaryKnown[sessionId];
@@ -2369,8 +2370,9 @@
   async function loadMessages(sessionId) {
     sessionLoadRequestId++;
     const requestId = sessionLoadRequestId;
-    // This authoritative history load supersedes older recovery reads.
-    invalidateUncertainSendRecovery(sessionId);
+    // This history read supersedes older recovery reads, but its result
+    // decides whether the pending recovery itself should be cleared.
+    invalidateUncertainSendRead(sessionId);
 
     clearMessages();
     showStatus("Loading...", false);
@@ -2390,7 +2392,7 @@
       // Other errors — show if still current
       if (requestId === sessionLoadRequestId &&
           currentSessionId === sessionId) {
-        invalidateUncertainSendRecovery(sessionId);
+        clearUncertainSendRecovery(sessionId);
         renderEmptyChat();
         showStatus(err.message, true);
       }
@@ -2404,7 +2406,7 @@
     // A malformed list must never reach renderMessages or touch
     // sessionLastMessageId.
     if (!isValidMessageList(data, sessionId)) {
-      invalidateUncertainSendRecovery(sessionId);
+      clearUncertainSendRecovery(sessionId);
       sessionLastMessageBoundaryKnown[sessionId] = false;
       renderEmptyChat();
       showStatus("The server returned an invalid response.", true);
@@ -2413,8 +2415,51 @@
 
     // The request may have started before the recovery token was created.
     // Invalidate again when this newer result actually takes over the view.
-    invalidateUncertainSendRecovery(sessionId);
-    setHistoryState(sessionId, data.length > 0);
+    invalidateUncertainSendRead(sessionId);
+    const recovery = uncertainSendRecoveryBySession[sessionId];
+    if (recovery !== null && recovery !== undefined) {
+      const outcome = inspectUncertainSendHistory(
+        data,
+        recovery.originalText,
+        recovery.lastMessageIdBeforeSend,
+        recovery.lastMessageBoundaryKnown,
+      );
+      if (outcome.status !== "unknown") {
+        // A history load may be the first confirmation, but it is never a
+        // user-initiated send and must not refresh the global session list.
+        await applyUncertainSendOutcome(
+          recovery, outcome, recovery.userMessageId === null, false,
+        );
+        return;
+      }
+      if (recovery.userMessageId === null) {
+        // The initial inspection is still unresolved.  There is no saved-user
+        // confirmation to preserve, so keep the conservative generic warning.
+        clearUncertainSendRecovery(sessionId);
+        setHistoryState(sessionId, data.length > 0);
+        if (data.length === 0) {
+          sessionLastMessageId[sessionId] = 0;
+          sessionLastMessageBoundaryKnown[sessionId] = true;
+          renderEmptyChat();
+        } else {
+          renderMessages(data);
+        }
+        showStatus(
+          "Request status is uncertain. Review the conversation before resending.",
+          true,
+        );
+        return;
+      }
+      // A later ambiguous result cannot undo an earlier saved-user
+      // confirmation.  Keep the same recovery available for another read.
+      recovery.phase = "pending";
+      syncUncertainSendRecoveryControl();
+    }
+
+    setHistoryState(
+      sessionId,
+      data.length > 0 || (recovery !== null && recovery !== undefined),
+    );
     if (data.length === 0) {
       sessionLastMessageId[sessionId] = 0;
       sessionLastMessageBoundaryKnown[sessionId] = true;
@@ -2422,7 +2467,11 @@
     } else {
       renderMessages(data);
     }
-    clearStatus();
+    if (recovery !== null && recovery !== undefined) {
+      showStatus(UNCERTAIN_REPLY_PENDING_TEXT, true);
+    } else {
+      clearStatus();
+    }
   }
 
   /**
@@ -2847,7 +2896,7 @@
     };
 
     // A newer send supersedes any pending recovery for this session.
-    invalidateUncertainSendRecovery(sendingSessionId);
+    clearUncertainSendRecovery(sendingSessionId);
     setSendingState(true);
     showStatus("Generating...", false);
 
@@ -2867,7 +2916,7 @@
       }
 
       // A valid send result is newer than any outstanding recovery read.
-      invalidateUncertainSendRecovery(sendingSessionId);
+      clearUncertainSendRecovery(sendingSessionId);
 
       // --- Success --------------------------------------------------
       // Only mutate the visible conversation while that conversation is
@@ -2918,7 +2967,15 @@
       : "重新检查";
   }
 
-  function invalidateUncertainSendRecovery(sessionId) {
+  function invalidateUncertainSendRead(sessionId) {
+    const recovery = uncertainSendRecoveryBySession[sessionId];
+    if (recovery !== null && recovery !== undefined) {
+      recovery.readGeneration = (recovery.readGeneration || 0) + 1;
+    }
+  }
+
+  function clearUncertainSendRecovery(sessionId) {
+    invalidateUncertainSendRead(sessionId);
     delete uncertainSendRecoveryBySession[sessionId];
     syncUncertainSendRecoveryControl();
   }
@@ -2943,18 +3000,20 @@
     sessionLastMessageBoundaryKnown[sessionId] = true;
   }
 
-  async function applyUncertainSendOutcome(recovery, outcome, isInitial) {
+  async function applyUncertainSendOutcome(
+    recovery, outcome, isInitial, refreshSessionList,
+  ) {
     const sessionId = recovery.sessionId;
     if (outcome.status === "succeeded") {
       updateUncertainSendHistory(recovery, outcome);
-      invalidateUncertainSendRecovery(sessionId);
+      clearUncertainSendRecovery(sessionId);
       if (isInitial) clearInitialUncertainSendDraft(recovery);
       if (currentSessionId === sessionId) {
         renderMessages(outcome.messages);
         scrollMessagesToBottom();
         clearStatus();
       }
-      await refreshSessions(true);
+      if (refreshSessionList) await refreshSessions(true);
       return;
     }
 
@@ -2978,7 +3037,7 @@
 
     // A failed or ambiguous recheck stays pending and never touches input.
     if (isInitial) {
-      invalidateUncertainSendRecovery(sessionId);
+      clearUncertainSendRecovery(sessionId);
       if (currentSessionId === sessionId) {
         showStatus(
           "Request status is uncertain. Review the conversation before resending.",
@@ -2995,23 +3054,22 @@
   }
 
   async function runUncertainSendRecovery(recovery, isInitial) {
+    const readGeneration = recovery.readGeneration || 0;
     const outcome = await inspectUncertainSend(
       recovery.sessionId,
       recovery.originalText,
       recovery.lastMessageIdBeforeSend,
       recovery.lastMessageBoundaryKnown,
     );
-    // Newer history, a newer send, or session deletion invalidates the token.
-    if (uncertainSendRecoveryBySession[recovery.sessionId] !== recovery) return;
-    await applyUncertainSendOutcome(recovery, outcome, isInitial);
+    // Newer history, a newer send, or session deletion invalidates this read.
+    if (uncertainSendRecoveryBySession[recovery.sessionId] !== recovery ||
+        recovery.readGeneration !== readGeneration) return;
+    await applyUncertainSendOutcome(recovery, outcome, isInitial, isInitial);
   }
 
-  /**
-   * Re-fetch the messages for a session and analyse what actually
-   * happened to an uncertain send.  No DOM or input state is changed here.
-   */
-  async function inspectUncertainSend(
-    sendingSessionId,
+  /** Classify an already validated history without changing any state. */
+  function inspectUncertainSendHistory(
+    msgs,
     originalText,
     lastMessageIdBeforeSend,
     lastMessageBoundaryKnown,
@@ -3019,18 +3077,6 @@
     // Without a trustworthy pre-send boundary, no message can be assigned
     // to this request.  Fail closed before matching any old identical text.
     if (lastMessageBoundaryKnown !== true) {
-      return { status: "unknown" };
-    }
-
-    let msgs;
-    try {
-      msgs = await fetchMessages(sendingSessionId);
-    } catch (_) {
-      return { status: "unknown" };
-    }
-
-    // A malformed list must never reach findSentMessages — fail closed.
-    if (!isValidMessageList(msgs, sendingSessionId)) {
       return { status: "unknown" };
     }
 
@@ -3061,6 +3107,37 @@
     };
   }
 
+  /**
+   * Re-fetch the messages for a session and analyse what actually
+   * happened to an uncertain send.  No DOM or input state is changed here.
+   */
+  async function inspectUncertainSend(
+    sendingSessionId,
+    originalText,
+    lastMessageIdBeforeSend,
+    lastMessageBoundaryKnown,
+  ) {
+    if (lastMessageBoundaryKnown !== true) {
+      return { status: "unknown" };
+    }
+
+    let msgs;
+    try {
+      msgs = await fetchMessages(sendingSessionId);
+    } catch (_) {
+      return { status: "unknown" };
+    }
+
+    // A malformed list must never reach findSentMessages — fail closed.
+    if (!isValidMessageList(msgs, sendingSessionId)) {
+      return { status: "unknown" };
+    }
+
+    return inspectUncertainSendHistory(
+      msgs, originalText, lastMessageIdBeforeSend, lastMessageBoundaryKnown,
+    );
+  }
+
   async function handleUncertainSendOutcome(
     sendingSessionId,
     originalText,
@@ -3076,6 +3153,7 @@
       lastMessageBoundaryKnown: lastMessageBoundaryKnown,
       inputContext: inputContext || null,
       phase: "inspecting",
+      readGeneration: 0,
       userMessageId: null,
     };
     uncertainSendRecoveryBySession[sendingSessionId] = recovery;
@@ -3122,7 +3200,7 @@
   ) {
     const errStatus = (err instanceof ApiError) ? err.status : 0;
     if (errStatus !== 0 && errStatus < 500) {
-      invalidateUncertainSendRecovery(sendingSessionId);
+      clearUncertainSendRecovery(sendingSessionId);
     }
 
     // --- 409/503: model compatibility — early branch --------------------

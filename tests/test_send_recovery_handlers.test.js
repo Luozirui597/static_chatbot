@@ -131,7 +131,8 @@ function buildHarness() {
   vm.createContext(context);
   const names = [
     "handleSendFailure", "handleUncertainSendOutcome", "inspectUncertainSend",
-    "syncUncertainSendRecoveryControl", "invalidateUncertainSendRecovery",
+    "syncUncertainSendRecoveryControl", "invalidateUncertainSendRead",
+    "clearUncertainSendRecovery", "inspectUncertainSendHistory",
     "clearInitialUncertainSendDraft", "updateUncertainSendHistory",
     "applyUncertainSendOutcome", "runUncertainSendRecovery",
     "recheckUncertainSend", "loadMessages", "removeSessionLocally",
@@ -455,6 +456,64 @@ describe("real send-failure recovery handlers", function () {
     assert.equal(h.lastStatus, null);
   });
 
+  it("switching back with still no reply restores the pending recheck UI", async function () {
+    reset(h, { inputValue: "hello", messages: [
+      { id: 6, role: "user", content: "hello" },
+    ] });
+    await failUncertain(h, 500);
+    const recoveryId = h.uncertainSendRecoveryBySession[7].id;
+    h.fetchMode = "defer";
+    const oldRecheck = h.recheckUncertainSend(7, recoveryId);
+    h.currentSessionId = 8;
+    h.inputEl.value = "session eight draft";
+    h.currentSessionId = 7;
+    h.inputEl.value = "session seven draft";
+
+    h.fetchMode = "list";
+    h.messages = [{ id: 6, role: "user", content: "hello" }];
+    await h.loadMessages(7);
+    h.deferredResolve([
+      { id: 6, role: "user", content: "hello" },
+      { id: 7, role: "assistant", content: "stale answer" },
+    ]);
+    await oldRecheck;
+
+    assert.equal(h.inputEl.value, "session seven draft");
+    assert.equal(h.lastStatus.text, "消息已保存，回复状态尚未确定");
+    assert.equal(h.recheckSendBtn.hidden, false);
+    assert.equal(h.recheckSendBtn.disabled, false);
+    assert.equal(h.uncertainSendRecoveryBySession[7].id, recoveryId);
+    assert.equal(h.postCount, 0);
+  });
+
+  it("background recheck success does not refresh sessions or disturb the visible session", async function () {
+    reset(h, { inputValue: "hello", messages: [
+      { id: 6, role: "user", content: "hello" },
+    ] });
+    await failUncertain(h, 500);
+    const recoveryId = h.uncertainSendRecoveryBySession[7].id;
+    h.fetchMode = "defer";
+    const recheck = h.recheckUncertainSend(7, recoveryId);
+    h.currentSessionId = 8;
+    h.inputEl.value = "session eight draft";
+    h.lastStatus = { text: "session eight status", isError: false };
+    h.rendered = [{ id: 30, role: "assistant", content: "session eight" }];
+    const visibleMessages = h.rendered;
+    h.refreshSessions = async function () {
+      throw new Error("recheck must not refresh the global session list");
+    };
+
+    h.deferredResolve([
+      { id: 6, role: "user", content: "hello" },
+      { id: 7, role: "assistant", content: "session seven answer" },
+    ]);
+    await recheck;
+    assert.equal(h.inputEl.value, "session eight draft");
+    assert.equal(h.lastStatus.text, "session eight status");
+    assert.equal(h.rendered, visibleMessages);
+    assert.equal(h.postCount, 0);
+  });
+
   it("session deletion invalidates an outstanding recheck", async function () {
     reset(h, { inputValue: "hello", messages: [
       { id: 6, role: "user", content: "hello" },
@@ -629,6 +688,51 @@ describe("real sendMessage success/session guard", function () {
     assert.equal(h.rendered[0].content, "hello");
     assert.equal(h.appended.length, 2);
     assert.equal(h.postCount, 2);
+  });
+  it("New Chat hides the previous session's pending recheck button", async function () {
+    const h = buildSendHarness();
+    h.currentSessionId = 7;
+    h.sessions = [{ id: 7 }];
+    h.uncertainSendRecoveryBySession[7] = {
+      id: 1,
+      sessionId: 7,
+      phase: "pending",
+    };
+    h.syncUncertainSendRecoveryControl();
+    assert.equal(h.recheckSendBtn.hidden, false);
+
+    h.selectedProfileId = "profile-1";
+    h.createSessionRequest = async function () {
+      return {
+        id: 9,
+        title: "New chat",
+        created_at: "2026-11-27T00:00:00Z",
+        updated_at: "2026-11-27T00:00:00Z",
+        llm_profile_id: "profile-1",
+        llm_profile_label: "Fake",
+        llm_profile_status: "ready",
+        llm_model_snapshot: "fake",
+      };
+    };
+    h.isValidSessionResponse = function () { return true; };
+    h.renderCurrentSessionMeta = function () {};
+    h.updateControlStates = function () {};
+    h.renderCurrentProfileBar = function () {};
+    h.renderInteractionModeBar = function () {};
+    h.renderHistoryReviewPanel = function () {};
+    h.setInteractionModeDraftForSession = function () {};
+    h.closeSidebarOnMobile = function () {};
+    h.inputEl.focus = function () {};
+    h.newChatBtn = { disabled: false, focus: function () {} };
+    h.sessionCompatibilityNoticeEl = { hidden: true, focus: function () {} };
+    vm.runInContext([
+      extractFunction("syncCurrentSessionUI"),
+      extractFunction("newChat"),
+    ].join("\n\n"), h);
+
+    await h.newChat();
+    assert.equal(h.currentSessionId, 9);
+    assert.equal(h.recheckSendBtn.hidden, true);
   });
 });
 
