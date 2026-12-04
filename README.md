@@ -1,61 +1,60 @@
 # Teachable Agent
 
 Teachable Agent is a local chat app for learning by teaching. Teach an agent
-in a conversation using the fixed A+B teaching strategy, or review what you
+in a conversation using one of three teaching strategies, or review what you
 previously taught it. The app uses FastAPI, SQLite, and a plain HTML, CSS, and
 JavaScript frontend.
 
+## What changed in this branch
+
+This branch builds on the fixed A+B teaching version at commit `6363ee0`.
+
+| Area | Fixed A+B version | Selectable teaching strategies |
+| --- | --- | --- |
+| Receive teaching | Every session used A+B. | Each chat can use A, B, or A+B. New chats start with A+B. Each message records the strategy in effect when it was sent. |
+| Existing chats | New turns always used A+B. | Saved A, B, and A+B choices resume. Old Standard chats and chats without a saved choice use A+B for future turns. Historical message records retain their original values. |
+| Chat settings | Mode, strategy badge, and model controls had separate layouts. | A shared settings panel groups mode, strategy, and model. It starts collapsed on small screens, and the active settings appear in the header. |
+| English follow-ups | English replies about Chinese teaching could fail language validation. | In ordinary Receive teaching, repeated English questions can draw on recent Chinese teaching. After a language mismatch, the app can regenerate once and validates the new reply before saving it. |
+
 ## Quick start
 
-Have Git and Python 3.13 available. A clean install of the manual start path
-was verified on Apple Silicon with Python 3.13.3.
+Use Git and Python 3.13. From a terminal on macOS or Linux:
 
 ```bash
-git clone --branch feature/teachable-agent --single-branch https://github.com/Luozirui597/static_chatbot.git
+git clone --branch feature/selectable-teaching-strategies --single-branch https://github.com/Luozirui597/static_chatbot.git
 cd static_chatbot
-git checkout <release-commit-sha>
-git rev-parse HEAD
-python3 -m venv .venv
+python3.13 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
 cp .env.example .env
-```
-
-For a class trial, replace `<release-commit-sha>` with the full commit supplied
-by the release owner. The output of `git rev-parse HEAD` must match it exactly;
-the branch name alone does not confirm the trial version.
-
-Start the web app from the repository root.
-
-```bash
 .venv/bin/python -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
 ```
 
-Open [the web app](http://127.0.0.1:8000), create a chat, and send a message.
-The default `LLM_MODE=fake` gives a simulated reply without a model download
-or API key. Use it only to validate installation, startup, message saving, and
-history reload after restart. It cannot validate real-model A+B compliance,
-focused follow-up questions, `[inferred]`, or relation inference. The app
-creates `data/chatbot.db` on first startup and saves conversations across
-restarts. Press Ctrl+C in the terminal to stop the app.
+Open [the local chat page](http://127.0.0.1:8000) and click **+ New Chat**.
+The default `LLM_MODE=fake` provides simulated replies for checking the UI
+and persistence. To try the teaching strategies with a real model, follow
+**Real mode** below and restart the server. Conversations are stored in
+`data/chatbot.db` by default. Press Ctrl+C to stop the server.
+For a study, record the commit reported by `git rev-parse HEAD` and the model
+used so the same setup can be reproduced.
 
 ## Using the chat
 
-- **Model for new chats** applies to the next conversation. Use **Model for
-  this chat** and **Apply** to change the model of an existing conversation.
-- **Interaction mode for this chat** defaults to **Receive teaching**.
-  **Corrective** changes how the agent handles future messages.
-- **Receive teaching is fixed to A+B** in this release. The badge shows
-  **A+B — Inference and questions**; there is no strategy selector or
-  configuration setting for restoring Standard, A, or independent B. A+B may
-  apply one explicitly taught rule once or ask one focused question about a
-  missing teaching item. New Receive turns record the actual `ab` snapshot.
-  Older sessions and messages keep their saved settings and snapshots.
-- To start **History Review**, switch from **Receive teaching** to
-  **Corrective** after teaching the agent, click **Review previous teaching**
-  when offered, and confirm. The review uses the teaching history captured
-  at the switch. The app asks for additional confirmation when a remote
-  reviewer would receive messages from a different model or profile, or
-  from older turns with unknown model provenance.
+1. Set **Model for new chats** before creating a conversation, or use
+   **Chat settings → Model → Apply** for the current conversation.
+2. In **Chat settings**, select **Receive teaching** as the interaction mode.
+   Choose a **Teaching strategy** and click its **Apply** button. The header
+   shows the active choice. On a phone, tap **Chat settings** to expand it.
+3. Teach a rule and ask the agent to use it. **A** may apply one explicitly
+   taught rule and stops if a premise is missing. **B** can request more
+   teaching and reports conclusions directly taught by the user. **A+B**
+   may make one permitted inference or ask a focused question about a
+   missing premise. These are the intended behaviors to check with a real model.
+4. To try a language switch, teach the agent a simple relation in Chinese,
+   ask for a conclusion, then send `why?` followed by `why` in the same chat.
+   The explanation should be in English and may quote Chinese source terms.
+5. To start **History Review**, switch from **Receive teaching** to
+   **Corrective**, click **Review previous teaching** when offered, and
+   confirm. The review uses the teaching history captured at the switch.
 
 Optional [teaching-history retrieval](docs/development.md#teaching-history-retrieval)
 helps the agent use earlier teaching while replying in Receive teaching.
@@ -66,8 +65,7 @@ helps the agent use earlier teaching while replying in Receive teaching.
 
 To use an OpenAI-compatible remote API, edit the `.env` you copied during
 setup. For a class trial, use the provider base URL and exact model name
-specified by the release owner, and keep the previously verified release
-commit checked out.
+used for the study.
 
 ```dotenv
 LLM_MODE=real

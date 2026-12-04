@@ -28,6 +28,7 @@ from backend.database import (
 )
 from backend.reply_language import ReplyLanguageInputError
 from backend.schemas import SwitchTeachingStrategyRequest, SwitchTeachingStrategyResponse
+from backend.teaching_strategies import PRODUCTION_TEACHING_STRATEGIES
 from backend.exceptions import (
     HistoryReviewBoundaryUnavailable,
     HistoryReviewEventNotFound,
@@ -268,7 +269,7 @@ chat_service = ChatService(
     lock_registry=_session_locks,
     programmatic_history=programmatic_history_service,
     general_history=general_history_service,
-    fixed_receive_teaching_strategy="ab",
+    receive_teaching_strategies=PRODUCTION_TEACHING_STRATEGIES,
 )
 history_review_service = HistoryReviewService(
     profiles=_profiles,

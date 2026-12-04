@@ -1,4 +1,4 @@
-"""Production-entry tests for fixed A+B using only a fake model call."""
+"""Production-entry tests for selectable teaching strategies using only a fake model call."""
 
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ from backend.chat_service import (
 from backend.database import create_database_engine, create_tables, get_db
 from backend.models import ChatSession, Message
 from backend.teaching_strategies import (
+    PRODUCTION_TEACHING_STRATEGIES,
     get_teaching_prompt,
     get_teaching_prompt_version,
 )
@@ -50,11 +51,10 @@ def production_client(tmp_path, monkeypatch):
         main_module, "create_tables", lambda: create_tables(engine)
     )
     # This is the only business replacement: the production ChatService,
-    # routes, profile registry, and fixed-strategy assembly remain intact.
+    # routes, profile registry, and strategy selection remain intact.
     monkeypatch.setattr(
         main_module.chat_service._profiles.default.client, "generate", generate
     )
-    assert main_module.chat_service._fixed_receive_teaching_strategy == "ab"
     try:
         with TestClient(main_module.app) as client:
             yield client, factory, calls
@@ -63,15 +63,16 @@ def production_client(tmp_path, monkeypatch):
         engine.dispose()
 
 
-def _seed_old_b_session(factory):
+def _seed_old_session(factory, strategy="b"):
     profile = main_module.chat_service._profiles.default
     with factory() as db:
         chat_session = ChatSession(
-            title="old B",
+            title="Existing chat",
             llm_profile_id=profile.id,
             llm_model_snapshot=profile.model,
         )
-        chat_session.teaching_strategy = "b"
+        if strategy is not None:
+            chat_session.teaching_strategy = strategy
         db.add(chat_session)
         db.flush()
         for role, content in (("user", "旧教学"), ("assistant", "旧回复")):
@@ -85,7 +86,7 @@ def _seed_old_b_session(factory):
                 interaction_mode_snapshot="receive_teaching",
                 prompt_version_snapshot="old-b-prompt",
             )
-            message.teaching_strategy_snapshot = "b"
+            message.teaching_strategy_snapshot = strategy
             db.add(message)
         db.commit()
         return chat_session.id
@@ -114,66 +115,48 @@ def _stored_state(factory, session_id):
         )
 
 
-def test_actual_production_service_fixes_old_and_new_sessions_to_ab(
-    production_client,
-):
+@pytest.mark.parametrize("stored, effective", [
+    ("a", "a"), ("b", "b"), ("ab", "ab"), ("baseline", "ab"), (None, "ab"),
+])
+def test_existing_sessions_resume_with_effective_strategy(production_client, stored, effective):
     client, factory, calls = production_client
-    session_id = _seed_old_b_session(factory)
-    stored_before = _stored_state(factory, session_id)
-    assert stored_before[0] == "b"
-    assert [row[2] for row in stored_before[2]] == ["b", "b"]
-
-    for response in (
-        client.get(f"/api/sessions/{session_id}"),
-        client.get("/api/sessions"),
-    ):
-        assert response.status_code == 200
-        body = response.json()
-        session = body[0] if isinstance(body, list) else body
-        assert session["teaching_strategy"] == "ab"
-        assert session["teaching_strategy_switchable"] is False
-
-    for strategy in ("baseline", "a", "b", "ab"):
-        response = client.patch(
-            f"/api/sessions/{session_id}/teaching-strategy",
-            json={"teaching_strategy": strategy},
-        )
-        assert response.status_code == 409, response.text
-    assert _stored_state(factory, session_id) == stored_before
-    assert calls == []
-
-    response = client.post(
-        f"/api/sessions/{session_id}/messages",
-        json={"message": "请根据已经教授的内容回答。"},
-    )
+    sid = _seed_old_session(factory, stored)
+    before = _stored_state(factory, sid)
+    for session in (client.get(f"/api/sessions/{sid}").json(), client.get("/api/sessions").json()[0]):
+        assert session["teaching_strategy"] == effective
+        assert session["teaching_strategy_switchable"] is True
+    response = client.post(f"/api/sessions/{sid}/messages", json={"message": "请根据已教内容回答。"})
     assert response.status_code == 200, response.text
-    body = response.json()
-    expected_version = get_teaching_prompt_version("ab") + "+l1-zh"
     for key in ("user_message", "assistant_message"):
-        assert body[key]["teaching_strategy_snapshot"] == "ab"
-        assert body[key]["prompt_version_snapshot"] == expected_version
-    assert calls[-1][0]["content"].startswith(
-        get_teaching_prompt("ab").rstrip()
-    )
+        assert response.json()[key]["teaching_strategy_snapshot"] == effective
+        assert response.json()[key]["prompt_version_snapshot"] == get_teaching_prompt_version(effective) + "+l1-zh"
+    assert calls[-1][0]["content"].startswith(get_teaching_prompt(effective).rstrip())
+    after = _stored_state(factory, sid)
+    assert after[0] == before[0]
+    assert after[2][:2] == before[2]
+    history = client.get(f"/api/sessions/{sid}/messages").json()
+    assert [row["teaching_strategy_snapshot"] for row in history] == [stored, stored, effective, effective]
 
-    stored_after = _stored_state(factory, session_id)
-    assert stored_after[0] == "b"
-    assert stored_after[2][:2] == stored_before[2]
 
-    messages_response = client.get(f"/api/sessions/{session_id}/messages")
-    assert messages_response.status_code == 200
-    old_messages = messages_response.json()[:2]
-    assert [row["teaching_strategy_snapshot"] for row in old_messages] == [
-        "b", "b"
-    ]
-
+def test_production_switch_and_reload(production_client):
+    client, factory, calls = production_client
     created = client.post("/api/sessions")
     assert created.status_code == 201, created.text
-    new_id = created.json()["id"]
+    sid = created.json()["id"]
     assert created.json()["teaching_strategy"] == "ab"
-    assert created.json()["teaching_strategy_switchable"] is False
     with factory() as db:
-        assert db.get(ChatSession, new_id).teaching_strategy == "ab"
+        assert db.get(ChatSession, sid).teaching_strategy == "ab"
+    for strategy in ("a", "b", "ab"):
+        url = f"/api/sessions/{sid}"
+        response = client.patch(url + "/teaching-strategy", json={"teaching_strategy": strategy})
+        assert response.status_code == 200, response.text
+        assert client.get(url).json()["teaching_strategy"] == strategy
+        send = client.post(url + "/messages", json={"message": "请确认已教内容。"})
+        assert send.status_code == 200, send.text
+        assert calls[-1][0]["content"].startswith(get_teaching_prompt(strategy).rstrip())
+    assert client.patch(url + "/teaching-strategy", json={"teaching_strategy": "baseline"}).status_code == 422
+    history = client.get(url + "/messages").json()
+    assert [row["teaching_strategy_snapshot"] for row in history] == ["a", "a", "b", "b", "ab", "ab"]
 
 
 def test_actual_production_service_returns_404_for_missing_session(
@@ -181,7 +164,7 @@ def test_actual_production_service_returns_404_for_missing_session(
 ):
     client, _factory, calls = production_client
 
-    for strategy in ("baseline", "a", "b", "ab"):
+    for strategy in ("a", "b", "ab"):
         response = client.patch(
             "/api/sessions/999999/teaching-strategy",
             json={"teaching_strategy": strategy},
@@ -232,14 +215,14 @@ def test_actual_production_service_preserves_corrective_and_legacy_chat(
     production_client,
 ):
     client, factory, calls = production_client
-    session_id = _seed_old_b_session(factory)
+    session_id = _seed_old_session(factory)
 
     switched = client.patch(
         f"/api/sessions/{session_id}/interaction-mode",
         json={"interaction_mode": "corrective"},
     )
     assert switched.status_code == 200, switched.text
-    assert switched.json()["session"]["teaching_strategy"] == "ab"
+    assert switched.json()["session"]["teaching_strategy"] == "b"
     assert switched.json()["session"]["teaching_strategy_switchable"] is False
 
     corrective = client.post(
@@ -262,14 +245,67 @@ def test_actual_production_service_preserves_corrective_and_legacy_chat(
     assert client.get("/api/sessions").json() == before_sessions
 
 
-def test_fixed_production_configuration_is_narrow_and_exclusive():
-    with pytest.raises(ValueError, match=r"only be fixed to A\+B"):
-        ChatService(object(), fixed_receive_teaching_strategy="a")
+def test_selectable_production_configuration_is_valid_and_exclusive():
+    with pytest.raises(ValueError, match="supported"):
+        ChatService(object(), receive_teaching_strategies=("invalid",))
     with pytest.raises(ValueError, match="exclusive"):
         ChatService(
             object(),
-            fixed_receive_teaching_strategy="ab",
+            receive_teaching_strategies=PRODUCTION_TEACHING_STRATEGIES,
             frozen_receive_teaching_policy=FrozenReceiveTeachingPolicy(
                 system_prompt="frozen", prompt_version="frozen-v1"
             ),
         )
+
+
+@pytest.mark.parametrize("second_valid", [True, False])
+def test_english_followup_after_chinese_teaching(production_client, monkeypatch, second_valid):
+    client, _, _ = production_client
+    sid = client.post("/api/sessions").json()["id"]
+    url = f"/api/sessions/{sid}/messages"
+    assert client.post(url, json={"message": "松塔联络石桥。"}).status_code == 200
+    english = 'Because you taught that "松塔" links to "石桥".'
+    replies = iter(["这是未通过的回复。", english if second_valid else "这仍然是中文。"])
+    calls = []
+
+    async def generate(messages, **kwargs):
+        calls.append(copy.deepcopy(messages))
+        return next(replies)
+
+    monkeypatch.setattr(main_module.chat_service._profiles.default.client, "generate", generate)
+    response = client.post(url, json={"message": "why?"})
+    assert len(calls) == 2
+    assert calls[0][1:] == calls[1][1:]
+    assert "松塔联络石桥" in calls[0][1]["content"]
+    assert calls[0][-1]["content"] == "why?"
+    assert all("这是未通过的回复" not in row["content"] for row in calls[1])
+    history = client.get(url).json()
+    assert [row["role"] for row in history[2:]] == (["user", "assistant"] if second_valid else ["user"])
+    assert history[2]["prompt_version_snapshot"].endswith("+cs2+l1-en")
+    if second_valid:
+        assert response.status_code == 200
+        assert history[-1]["content"] == english
+    else:
+        assert response.status_code == 502
+
+def test_repeated_english_questions_keep_chinese_teaching_context(production_client, monkeypatch):
+    client, _, _ = production_client
+    url = f"/api/sessions/{client.post('/api/sessions').json()['id']}/messages"
+    assert client.post(url, json={"message": "规则和事实都在本图内成立。"}).status_code == 200
+
+    answers = iter(["Because the rule applies.", "因为规则成立。", "Both facts satisfy the rule.",
+                    "The rule applies within this graph."])
+
+    async def generate(messages, **kwargs):
+        return next(answers)
+
+    monkeypatch.setattr(main_module.chat_service._profiles.default.client, "generate", generate)
+    for question in ("why?", "why", "How so?"):
+        response = client.post(url, json={"message": question})
+        assert response.status_code == 200, response.text
+        assert response.json()["assistant_message"]["prompt_version_snapshot"].endswith("+cs2+l1-en")
+    saved = client.get(url).json()[2:]
+    assert [m["content"] for m in saved] == [
+        "why?", "Because the rule applies.", "why", "Both facts satisfy the rule.",
+        "How so?", "The rule applies within this graph.",
+    ]

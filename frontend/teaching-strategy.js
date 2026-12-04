@@ -1,8 +1,8 @@
 "use strict";
 
-var TEACHING_STRATEGIES = ["baseline", "a", "b", "ab"];
+var SELECTABLE_TEACHING_STRATEGIES = ["a", "b", "ab"];
 function isValidTeachingStrategy(value) {
-  return typeof value === "string" && TEACHING_STRATEGIES.indexOf(value) !== -1;
+  return typeof value === "string" && (value === "baseline" || SELECTABLE_TEACHING_STRATEGIES.includes(value));
 }
 function resolveTeachingStrategy(value) {
   return value === undefined ? "baseline" : (isValidTeachingStrategy(value) ? value : null);
@@ -34,7 +34,7 @@ function createTeachingStrategySwitchController(deps) {
   return {
     recheck: recheck,
     apply: async function (id, strategy) {
-      if (!Number.isSafeInteger(id) || id < 1 || !isValidTeachingStrategy(strategy)) {
+      if (!Number.isSafeInteger(id) || id < 1 || !SELECTABLE_TEACHING_STRATEGIES.includes(strategy)) {
         return {kind: "invalid"};
       }
       try {
@@ -56,7 +56,7 @@ function createTeachingStrategyControl(options) {
   var select = options.select, apply = options.apply, status = options.status;
   var drafts = Object.create(null), uncertain = Object.create(null), notes = Object.create(null);
   var controller = createTeachingStrategySwitchController(options);
-  TEACHING_STRATEGIES.forEach(function (value) {
+  SELECTABLE_TEACHING_STRATEGIES.forEach(function (value) {
     var option = document.createElement("option");
     option.value = value; option.textContent = teachingStrategyLabel(value);
     select.appendChild(option);
@@ -113,7 +113,7 @@ function createTeachingStrategyControl(options) {
 }
 
 if (typeof module !== "undefined" && module.exports) {
-  module.exports = {TEACHING_STRATEGIES: TEACHING_STRATEGIES,
+  module.exports = {SELECTABLE_TEACHING_STRATEGIES: SELECTABLE_TEACHING_STRATEGIES,
     isValidTeachingStrategy: isValidTeachingStrategy, resolveTeachingStrategy: resolveTeachingStrategy,
     teachingStrategyLabel: teachingStrategyLabel,
     createTeachingStrategySwitchController: createTeachingStrategySwitchController,

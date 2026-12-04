@@ -149,7 +149,7 @@ def _strip_non_text(text: str) -> str:
     return _strip_quotes(text)
 
 
-def _cjk(text: str) -> bool:
+def contains_han_text(text: str) -> bool:
     return bool(_CJK_RE.search(text))
 
 
@@ -281,7 +281,7 @@ def _persistent_from_history(history_texts: tuple[str, ...]) -> str | None:
 
 def _primary_language(text: str) -> str | None:
     clean = _strip_non_text(text)
-    has_cjk = _cjk(clean)
+    has_cjk = contains_han_text(clean)
     has_english = _english_cue(clean)
     if has_cjk and has_english:
         raise ReplyLanguageInputError(
@@ -298,7 +298,7 @@ def _primary_language(text: str) -> str | None:
 def _recent_history_language(history_texts: tuple[str, ...]) -> str | None:
     for text in reversed(history_texts):
         clean = _strip_non_text(text)
-        if not (_cjk(clean) or _english_cue(clean)):
+        if not (contains_han_text(clean) or _english_cue(clean)):
             continue
         try:
             primary = _primary_language(clean)
@@ -432,7 +432,7 @@ def _content_requests_only(current_text: str) -> bool:
 
 
 def _has_natural_language(text: str) -> bool:
-    return _cjk(text) or bool(_WORD_RE.search(text))
+    return contains_han_text(text) or bool(_WORD_RE.search(text))
 
 
 def _code_like(text: str) -> bool:
@@ -745,7 +745,7 @@ def validate_reply_language(
         " ",
         visible,
     )
-    has_cjk = _cjk(visible)
+    has_cjk = contains_han_text(visible)
     words = _WORD_RE.findall(visible)
     has_latin = bool(words)
     natural = has_cjk or has_latin

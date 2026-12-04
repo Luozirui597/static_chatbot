@@ -53,15 +53,11 @@ ask for missing teaching and avoid asking the teacher to supply the target
 answer. These behaviors are prompt contracts, and compliance is evaluated
 on model outputs.
 
-The production `backend.main` service fixes Receive teaching to `ab`. New
-sessions store `ab`; later Receive turns in older sessions also use `ab`
-without rewriting their saved session setting. Session responses expose the
-effective `ab` strategy with `teaching_strategy_switchable=false`, and the
-production strategy-switch endpoint rejects every valid strategy value.
-New Receive messages record the actual `ab` snapshot. Existing message
-snapshots remain unchanged. Standard, A, and independent B remain available
-only to separately constructed experiment services; there is no production
-environment setting that restores strategy selection.
+In production, each Receive teaching session uses its saved A, B, or A+B
+strategy. New sessions store A+B. Sessions with a legacy Standard setting
+or no saved strategy use A+B until a different strategy is applied. Each
+Receive message records the strategy actually used for the turn. Existing
+message snapshots retain their original values.
 
 ## History Review
 
@@ -93,11 +89,10 @@ Run the app and open [Swagger UI](http://127.0.0.1:8000/docs) for routes and
 schemas. The chat page uses `/api/sessions` and its child routes. The legacy
 `POST /api/chat` route provides stateless chat for existing clients.
 
-- The production `PATCH /api/sessions/{session_id}/teaching-strategy` route
-  returns `409` for every valid strategy value, including `ab`. Session
-  responses expose effective `ab` and `teaching_strategy_switchable=false`.
-  Messages expose a nullable `teaching_strategy_snapshot`; old values remain
-  readable and new Receive turns store `ab`.
+- `PATCH /api/sessions/{session_id}/teaching-strategy` accepts `a`, `b`,
+  and `ab` in Receive teaching mode. A request for `baseline` returns
+  `422`. Switching in Corrective mode returns `409`. Session responses
+  include the effective strategy and whether switching is available.
 - `GET /api/sessions/{session_id}/mode-switch-events` lists switches in both
   directions. Events with a `null` reviewable count are ineligible.
 - `POST /api/sessions/{session_id}/history-reviews` returns `201` for a new

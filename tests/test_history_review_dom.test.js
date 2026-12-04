@@ -195,9 +195,9 @@ describe("history review DOM contract", function () {
 
   it("bumps the style and app cache-busting query", function () {
     assert.equal(
-      indexHtml.includes('style.css?v=20261031-math1'), true);
+      indexHtml.includes('style.css?v=20261204-chat-settings'), true);
     assert.equal(
-      indexHtml.includes('app.js?v=20261128-send-title1'), true);
+      indexHtml.includes('app.js?v=20261204-chat-settings'), true);
     // app.js depends on the confirmer's setTitle support, so the module
     // that carries it must be cache-busted too.
     assert.equal(
@@ -270,7 +270,7 @@ describe("history review modal and layout CSS contract", function () {
     const primary = cssDeclarations(
       styleCss, '.dialog-actions button[data-variant="primary"]');
     assert.equal(secondary.background, "#f0f0f2");
-    assert.equal(primary.background, "#007aff");
+    assert.equal(primary.background, "var(--accent)");
     assert.equal(primary.color, "#ffffff");
 
     // Each dialog marks exactly one primary and one secondary button.

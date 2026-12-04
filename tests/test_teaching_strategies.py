@@ -58,9 +58,10 @@ def create(client):
 def test_strategy_is_persisted_and_used_with_language_constraint(setup, strategy):
     client, factory, model, _, _ = setup
     sid = create(client)
-    response = client.patch(f"/api/sessions/{sid}/teaching-strategy", json={"teaching_strategy": strategy})
-    assert response.status_code == 200, response.text
-    assert response.json()["session"]["teaching_strategy"] == strategy
+    if strategy != "baseline":
+        response = client.patch(f"/api/sessions/{sid}/teaching-strategy", json={"teaching_strategy": strategy})
+        assert response.status_code == 200, response.text
+        assert response.json()["session"]["teaching_strategy"] == strategy
     assert not model.calls
     assert client.get(f"/api/sessions/{sid}").json()["teaching_strategy"] == strategy
     assert client.get("/api/sessions").json()[0]["teaching_strategy"] == strategy

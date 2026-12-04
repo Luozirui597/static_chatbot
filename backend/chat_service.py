@@ -44,6 +44,7 @@ from backend.reply_language import (
     ReplyLanguageInputError,
     ReplyLanguageMismatchError,
     append_language_instruction,
+    contains_han_text,
     language_prompt_version,
     resolve_reply_language,
     validate_reply_language,
@@ -64,7 +65,8 @@ from backend.programmatic_history.service import (
 )
 from backend.general_history.service import GeneralHistoryService
 from backend.teaching_strategies import (
-    get_teaching_prompt, get_teaching_prompt_version, is_valid_teaching_strategy,
+    TEACHING_STRATEGIES, get_teaching_prompt, get_teaching_prompt_version,
+    is_valid_teaching_strategy,
 )
 
 # ---------------------------------------------------------------------------
@@ -430,7 +432,7 @@ class ChatService:
         programmatic_history: ProgrammaticHistoryService | None = None,
         general_history: GeneralHistoryService | None = None,
         frozen_receive_teaching_policy: FrozenReceiveTeachingPolicy | None = None,
-        fixed_receive_teaching_strategy: str | None = None,
+        receive_teaching_strategies: tuple[str, ...] = TEACHING_STRATEGIES,
     ) -> None:
         if llm_client is not None and profiles is not None:
             raise ValueError(
@@ -440,13 +442,15 @@ class ChatService:
             raise ValueError(
                 "Either llm_client or profiles must be provided"
             )
-        if fixed_receive_teaching_strategy not in (None, "ab"):
-            raise ValueError("Production Receive teaching can only be fixed to A+B")
+        if not receive_teaching_strategies or not all(
+            is_valid_teaching_strategy(value) for value in receive_teaching_strategies
+        ):
+            raise ValueError("Expected supported Receive teaching strategies")
         if (
-            fixed_receive_teaching_strategy is not None
+            receive_teaching_strategies != TEACHING_STRATEGIES
             and frozen_receive_teaching_policy is not None
         ):
-            raise ValueError("Fixed production strategy and frozen experiments are exclusive")
+            raise ValueError("Production strategy selection and frozen experiments are exclusive")
         if frozen_receive_teaching_policy is not None:
             if not isinstance(frozen_receive_teaching_policy, FrozenReceiveTeachingPolicy):
                 raise TypeError("Expected FrozenReceiveTeachingPolicy")
@@ -464,9 +468,15 @@ class ChatService:
         self._programmatic_history = programmatic_history
         self._general_history = general_history
         self._frozen_receive_teaching_policy = frozen_receive_teaching_policy
-        self._fixed_receive_teaching_strategy = fixed_receive_teaching_strategy
+        self._receive_teaching_strategies = receive_teaching_strategies
 
     # -- helpers ------------------------------------------------------------
+
+    def _effective_teaching_strategy(self, session: ChatSession) -> str:
+        stored = session.teaching_strategy
+        if stored in self._receive_teaching_strategies:
+            return stored
+        return self._receive_teaching_strategies[0]
 
     def build_session_response(self, session: ChatSession) -> dict:
         """Return a dict with all public session fields plus profile info.
@@ -482,13 +492,9 @@ class ChatService:
             "id": session.id,
             "title": session.title,
             "interaction_mode": session.interaction_mode,
-            "teaching_strategy": (
-                self._fixed_receive_teaching_strategy
-                or session.teaching_strategy
-            ),
+            "teaching_strategy": self._effective_teaching_strategy(session),
             "teaching_strategy_switchable": (
-                self._fixed_receive_teaching_strategy is None
-                and self._frozen_receive_teaching_policy is None
+                self._frozen_receive_teaching_policy is None
                 and session.interaction_mode == RECEIVE_TEACHING_MODE
             ),
             "created_at": session.created_at,
@@ -563,8 +569,8 @@ class ChatService:
             llm_profile_id=profile.id,
             llm_model_snapshot=profile.model,
         )
-        if self._fixed_receive_teaching_strategy is not None:
-            session.teaching_strategy = self._fixed_receive_teaching_strategy
+        if session.teaching_strategy != self._receive_teaching_strategies[0]:
+            session.teaching_strategy = self._receive_teaching_strategies[0]
         db.add(session)
         try:
             db.commit()
@@ -689,8 +695,7 @@ class ChatService:
                 else None
             )
             effective_teaching_strategy = (
-                self._fixed_receive_teaching_strategy
-                or chat_session.teaching_strategy
+                self._effective_teaching_strategy(chat_session)
                 if interaction_mode == RECEIVE_TEACHING_MODE and frozen_policy is None
                 else "baseline"
             )
@@ -725,6 +730,7 @@ class ChatService:
             # in the DB yet, so it is excluded naturally.
             language_plan = None
             language_target = None
+            english_with_chinese_teaching = False
             language_history_rows: list[Message] = []
             if interaction_mode == RECEIVE_TEACHING_MODE and frozen_policy is None:
                 language_history_rows = list(
@@ -735,15 +741,27 @@ class ChatService:
                         .limit(MAX_HISTORY_MESSAGES)
                     ).scalars().all()
                 )
-                language_plan = resolve_reply_language(
-                    content,
-                    tuple(
-                        m.content
-                        for m in reversed(language_history_rows)
-                        if m.role == "user"
-                    ),
+                teacher_history = tuple(
+                    m.content for m in reversed(language_history_rows) if m.role == "user"
                 )
+                language_plan = resolve_reply_language(content, teacher_history)
                 language_target = language_plan.target
+                english_with_chinese_teaching = (
+                    language_target == "en"
+                    and any(row.role == "assistant" for row in language_history_rows)
+                    and any(map(contains_han_text, teacher_history))
+                )
+                if english_with_chinese_teaching:
+                    system_prompt += (
+                        "\nFor a brief follow-up such as 'why?', explain the result of "
+                        "the most recent substantive question using the teacher's facts "
+                        "and the current strategy. Write the reasoning in English. "
+                        "Paraphrase the facts in English. Put any Chinese name or required "
+                        "verbatim citation in double quotes, "
+                        "exactly as written by the teacher. You may use X, Y and Z "
+                        "after identifying them. Do not invent premises."
+                    )
+                    prompt_version += "+cs2"
                 system_prompt = append_language_instruction(
                     system_prompt, language_target
                 )
@@ -1288,21 +1306,35 @@ class ChatService:
                     )
 
                 if language_target is not None:
-                    try:
-                        validate_reply_language(
-                            reply,
-                            target=language_target,
-                            current_text=user_message.content,
-                            evidence_texts=_language_evidence_texts(
-                                llm_messages,
-                                current_content=user_message.content,
-                            ),
-                        )
-                    except ReplyLanguageMismatchError as exc:
-                        raise LLMError(
-                            detail={"code": exc.code, "message": exc.message},
-                            status_code=502,
-                        ) from exc
+                    evidence = _language_evidence_texts(
+                        llm_messages, current_content=user_message.content
+                    )
+                    for attempt in range(2):
+                        try:
+                            validate_reply_language(
+                                reply, target=language_target,
+                                current_text=user_message.content, evidence_texts=evidence,
+                            )
+                            break
+                        except ReplyLanguageMismatchError as exc:
+                            if (attempt or not english_with_chinese_teaching
+                                    or general_answer is not None or programmatic_messages is not None):
+                                raise LLMError(
+                                    detail={"code": exc.code, "message": exc.message},
+                                    status_code=502,
+                                ) from exc
+                            # Regenerate from the original teaching. A rejected reply
+                            # is neither evidence for the next call nor a saved turn.
+                            retry_prompt = llm_messages[0]["content"] + (
+                                "\nYour last attempt failed the English-language check. "
+                                "Answer the question again in English. Use quoted source "
+                                "names or their established variables throughout."
+                            )
+                            reply = await _generate_reply_for_mode(
+                                llm_client=llm_client, interaction_mode=interaction_mode,
+                                profile_kind=profile.kind,
+                                messages=[{"role": "system", "content": retry_prompt}, *llm_messages[1:]],
+                            )
 
                 # Save assistant message with the SAME captured snapshot
                 # triple as the user message — never re-resolved.
@@ -1346,8 +1378,8 @@ class ChatService:
 
 
     async def switch_teaching_strategy(self, session_id: int, strategy: str, db: Session) -> ChatSession:
-        if not is_valid_teaching_strategy(strategy):
-            raise ValueError("Unknown teaching strategy")
+        if strategy not in self._receive_teaching_strategies:
+            raise ValueError("Unavailable teaching strategy")
         if self._frozen_receive_teaching_policy is not None:
             raise ValueError("Frozen experiments do not switch teaching strategies")
         async with self._lock_registry.session_lock(session_id):
@@ -1358,8 +1390,6 @@ class ChatService:
                 ).first()
                 if session is None:
                     raise SessionNotFoundError(session_id)
-                if self._fixed_receive_teaching_strategy is not None:
-                    raise ValueError("Production Receive teaching is fixed to A+B")
                 if session.interaction_mode != RECEIVE_TEACHING_MODE:
                     raise ValueError("Switch to Receive teaching before changing teaching strategy")
                 if session.teaching_strategy != strategy:

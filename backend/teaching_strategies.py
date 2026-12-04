@@ -11,6 +11,8 @@ from backend.interaction_modes import (
 
 TEACHING_STRATEGIES = ("baseline", "a", "b", "ab")
 DEFAULT_TEACHING_STRATEGY = "baseline"
+# First entry is the initial strategy and the fallback for legacy sessions.
+PRODUCTION_TEACHING_STRATEGIES = ("ab", "a", "b")
 _PROMPTS = Path(__file__).with_name("prompts")
 _BASE = (_PROMPTS / "teaching_base_v1.txt").read_text(encoding="utf-8")
 _STRATEGIES = {

@@ -64,6 +64,7 @@ test("fixed A+B hides the selector but keeps its badge visible", async (t) => {
     validateSession: valid,
   });
 
+  assert.deepEqual(elements.select.children.map(option => option.value), ["a", "b", "ab"]);
   control.render();
   assert.equal(elements.bar.hidden,true);
   assert.equal(elements.badge.hidden,false);
@@ -94,7 +95,8 @@ function makeElement() {
   return {
     hidden: false, textContent: "", value: "", disabled: false,
     listeners: Object.create(null),
-    appendChild: function () {},
+    children: [],
+    appendChild: function (child) { this.children.push(child); },
     addEventListener: function (name, listener) { this.listeners[name] = listener; },
   };
 }

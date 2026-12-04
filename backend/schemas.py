@@ -246,7 +246,7 @@ class SwitchInteractionModeRequest(BaseModel):
 
 
 class SwitchTeachingStrategyRequest(BaseModel):
-    teaching_strategy: TeachingStrategy
+    teaching_strategy: Literal["a", "b", "ab"]
     model_config = ConfigDict(extra="forbid")
 
 

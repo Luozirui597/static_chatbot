@@ -4257,6 +4257,8 @@
     // transitions start in the correct closed state.
     sidebarEl.classList.add("collapsed");
     if (isMobile()) {
+      const settings = document.getElementById("chatSettings");
+      if (settings) settings.open = false;
       sidebarToggleEl.setAttribute("aria-expanded", "false");
     } else {
       sidebarToggleEl.setAttribute("aria-expanded", "true");
