@@ -7,21 +7,38 @@ JavaScript frontend.
 
 ## What changed in this branch
 
-This branch builds on the fixed A+B teaching version at commit `6363ee0`.
+`feature/verified-teaching-v6` builds on the selectable strategies in
+`0c47c94`. In ordinary **Receive teaching** with an API model, the model
+proposes an action and cites what the teacher said. The backend checks the
+action against the selected strategy, the available sources and the rules
+below before saving the reply.
 
-| Area | Fixed A+B version | Selectable teaching strategies |
+| Strategy | When a rule applies | When one premise is missing |
 | --- | --- | --- |
-| Receive teaching | Every session used A+B. | Each chat can use A, B, or A+B. New chats start with A+B. Each message records the strategy in effect when it was sent. |
-| Existing chats | New turns always used A+B. | Saved A, B, and A+B choices resume. Old Standard chats and chats without a saved choice use A+B for future turns. Historical message records retain their original values. |
-| Chat settings | Mode, strategy badge, and model controls had separate layouts. | A shared settings panel groups mode, strategy, and model. It starts collapsed on small screens, and the active settings appear in the header. |
-| English follow-ups | English replies about Chinese teaching could fail language validation. | In ordinary Receive teaching, repeated English questions can draw on recent Chinese teaching. After a language mismatch, the app can regenerate once and validates the new reply before saving it. |
+| A | Apply one taught rule and label the result `[inferred]`. | State the gap and stop. |
+| B | Report only what the teacher directly stated. | May ask for one teaching item, including the target itself. |
+| A+B (default) | Apply one taught rule and label the result `[inferred]`. | May ask for one missing premise without asking for the target answer. |
+
+A direct answer takes priority in all three strategies. V6 supports one
+application of a taught relation, condition, category property, combination
+of relations or deterministic operation. The local model keeps its earlier
+prompt behavior. History Review and frozen experiments run separately.
+
+**Before using an API model**, allow for a larger context. The backend
+selects teacher messages from the last 200 stored messages in the chat
+and may send up to six earlier teaching excerpts (4,000 characters total)
+to the provider. Use a separate database when comparing versions. Earlier
+branches may reject the new `teaching_memory_records` table at startup.
+
+See the [V6 update in Chinese](docs/updates/2026-12-19.md) for a worked
+example, supported rules, limitations and offline test results.
 
 ## Quick start
 
 Use Git and Python 3.13. From a terminal on macOS or Linux:
 
 ```bash
-git clone --branch feature/selectable-teaching-strategies --single-branch https://github.com/Luozirui597/static_chatbot.git
+git clone --branch feature/verified-teaching-v6 --single-branch https://github.com/Luozirui597/static_chatbot.git
 cd static_chatbot
 python3.13 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
@@ -56,8 +73,8 @@ used so the same setup can be reproduced.
    **Corrective**, click **Review previous teaching** when offered, and
    confirm. The review uses the teaching history captured at the switch.
 
-Optional [teaching-history retrieval](docs/development.md#teaching-history-retrieval)
-helps the agent use earlier teaching while replying in Receive teaching.
+See [teaching-history retrieval](docs/development.md#teaching-history-retrieval)
+for the V6 source selection rules and the older optional paths.
 
 ## Model setup
 
@@ -102,6 +119,7 @@ bash scripts/stop-demo.sh
 | [Development](docs/development.md) | Code layout, chat and review behavior, API, configuration, database maintenance, and tests |
 | [macOS launcher](docs/macos-launcher.md) | Ollama setup, demo startup and shutdown, logs, and troubleshooting |
 | [Changelog](CHANGELOG.md) | Changes by component |
+| [V6 update](docs/updates/2026-12-19.md) | Verified teaching actions, memory and offline validation |
 | [Development update](docs/updates/2026-11-06.md) | Experiment results, validation, and known follow-ups for the 2026-11-06 update |
 
 When the app is running, [Swagger UI](http://127.0.0.1:8000/docs) lists the API

@@ -1,8 +1,8 @@
 # Development guide
 
 Start with the [Quick start](../README.md#quick-start) to set up a checkout.
-`feature/teachable-agent` is the development and sharing branch and includes
-History Review. `static-baseline-v1` preserves the original Static Chatbot.
+`feature/verified-teaching-v6` extends `feature/selectable-teaching-strategies`.
+See the [V6 update](updates/2026-12-19.md) for examples and test results.
 
 ## Code layout
 
@@ -24,10 +24,10 @@ History Review. `static-baseline-v1` preserves the original Static Chatbot.
    model profile, interaction mode, teaching strategy, and prompt version.
    New sessions default to Receive teaching. A mode change applies to
    future turns and leaves the model binding intact.
-2. Ordinary Receive teaching reads the most recent 20 stored message rows
-   in the session before filtering for user messages. The user messages
-   inform the context and the reply-language decision. Optional retrieval
-   can bring in earlier teaching from the same session.
+2. Ordinary Receive teaching selects the last 200 stored rows for V6 API
+   actions and 20 for the other paths. Both counts include assistant rows.
+   The backend filters for user messages before building the teaching context
+   and choosing the reply language. It then appends the current request.
 3. The user message is committed before the model call. It records the
    model profile, kind and model, interaction mode, teaching strategy,
    and prompt version used for the turn. The strategy and language
@@ -45,13 +45,17 @@ preserves previous message snapshots. Older messages keep unknown snapshot
 fields. Switching a chat with history to a remote API model can require
 confirmation because later requests may send prior messages to that model.
 
-Standard, A, B, and A+B map to `baseline`, `a`, `b`, and `ab`. Strategy A
-allows one application of an explicitly taught rule. B may ask one focused
-question about missing teaching and leaves inference out. A+B permits one
-taught-rule application and at most one focused teaching request. Questions
-ask for missing teaching and avoid asking the teacher to supply the target
-answer. These behaviors are prompt contracts, and compliance is evaluated
-on model outputs.
+A and A+B may apply one explicitly taught rule. A describes a missing
+premise. A+B may ask for it once and cannot request the target answer.
+B may request a teaching item, including the target, but cannot infer.
+For ordinary API teaching the model proposes an intent and an action.
+[`teaching_intent.py`](../backend/teaching_intent.py) parses the request and
+restrictions. [`teaching_actions.py`](../backend/teaching_actions.py) checks
+sources, strategy permissions and R1, and delegates R2–R5 to
+[`teaching_rules.py`](../backend/teaching_rules.py). Only the rendered reply
+is shown to the teacher. [`teaching_followups.py`](../backend/teaching_followups.py)
+tracks recent questions in process memory. Restarting the service loses
+pending questions.
 
 In production, each Receive teaching session uses its saved A, B, or A+B
 strategy. New sessions store A+B. Sessions with a legacy Standard setting
@@ -124,7 +128,15 @@ backend after changing configuration.
 
 ### Teaching-history retrieval
 
-Both optional paths are off by default. In Receive teaching, fixed relation
+For ordinary API teaching with A, B or A+B,
+[`teaching_memory.py`](../backend/teaching_memory.py) can retrieve earlier
+teacher excerpts automatically once the recent window fills. It searches
+the same chat using anchors in the request, checks source annotations and
+later edits, and includes at most six excerpts totaling 4,000 characters.
+The model and the validator see the same excerpts. V6 bypasses the two
+legacy routes below even when their environment flags are enabled.
+
+Both legacy paths are off by default. On eligible older paths, fixed relation
 questions can use the reviewed `PROGRAMMATIC_HISTORY_*` path before the
 `GENERAL_HISTORY_*` path handles eligible general questions. Both retrieve
 from the current session and keep source message ids. This runs during a
@@ -149,6 +161,12 @@ records, mode-switch events, and review details. Deleting a session cascades
 to its messages and related review data. Startup tracks supported schema
 upgrades in `schema_migrations`. Session IDs in the current schema use
 SQLite `AUTOINCREMENT` so an old URL cannot be reused for a new session.
+
+V6 startup creates `teaching_memory_records` if absent. Each record links
+to a user message and stores a source digest, an optional annotation,
+retrieval diagnostics and model attempt metadata. Older versions can reject
+the additional table. Back up existing data and use a separate database for
+version comparisons.
 
 If startup reports a known legacy session ID schema that requires maintenance,
 stop the backend before running the maintenance command. Substitute the
