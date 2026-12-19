@@ -3362,9 +3362,66 @@ def test_trace_explicitly_named_wording_topic_still_retrieves(tmp_path):
         engine.dispose()
 
 
+@pytest.mark.parametrize("route", ["fixed", "general", "clarify"])
+@pytest.mark.parametrize("stored, effective", [("baseline", "ab"), ("a", "a"), ("b", "b"), ("ab", "ab")])
+def test_v6_history_cannot_bypass_action_validation(tmp_path, route, stored, effective):
+    from backend.models import TeachingMemoryRecord
+    from backend.teaching_strategies import API_ACTION_PROMPT, get_teaching_prompt
+
+    engine, factory, _ = _db_factory(tmp_path)
+    question = {
+        "fixed": "Does Kestrel link to Lumen?",
+        "general": "What is the Foobar protocol?",
+        "clarify": "What was the original wording of that rule?",
+    }[route]
+    fact = "The Foobar protocol uses a blue timer."
+    session_id, _ = _seed(
+        factory, ["I teach you this fact: Kestrel links to Lumen.", fact],
+        _visible_filler(20), question=question,
+    )
+    with factory() as db:
+        db.get(ChatSession, session_id).teaching_strategy = stored
+        db.commit()
+    # A legacy final answer has no action or evidence. V6 must reject it.
+    model = ScriptedModel(["The requested teaching is available."])
+    general = _install(factory, model, fixed=(route == "fixed"),
+                       receive_strategies=PRODUCTION_TEACHING_STRATEGIES)
+    try:
+        with TestClient(app) as client:
+            response = _post(client, session_id, question)
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["assistant_message"]["content"] == "I can't confirm that yet."
+        assert len(model.calls) == 1 and general.last_kwargs is None
+        messages = model.calls[0][0]
+        system = messages[0]["content"]
+        assert system.startswith(get_teaching_prompt(effective, api_actions=True).rstrip())
+        assert API_ACTION_PROMPT in system
+        assert system.count(LANGUAGE_INSTRUCTIONS["en"]) == 1
+        assert fact in [row["content"] for row in json.loads(messages[1]["content"])["messages"]]
+        for role in ("user", "assistant"):
+            row = body[role + "_message"]
+            assert row["prompt_version_snapshot"] == f"teach-{effective}-v6.0+history-context-b1+l1-en"
+            assert row["teaching_strategy_snapshot"] == effective
+        with factory() as db:
+            record = db.get(TeachingMemoryRecord, body["user_message"]["id"])
+            assert json.loads(record.retrieval)["window"] == 200
+            assert db.get(ChatSession, session_id).teaching_strategy == stored
+    finally:
+        _clear()
+        engine.dispose()
+
+
+@pytest.fixture
+def legacy_history_routes(monkeypatch):
+    # Isolate the old history adapters. The production V6 test above runs
+    # with the unmodified dispatcher and the same optional services enabled.
+    monkeypatch.setattr("backend.chat_service.PRODUCTION_TEACHING_STRATEGIES", ())
+
+
 @pytest.mark.parametrize("strategy", ["a", "b", "ab"])
 @pytest.mark.parametrize("route", ["fixed", "general", "clarify"])
-def test_production_strategy_survives_all_history_final_paths(tmp_path, strategy, route):
+def test_legacy_strategy_survives_all_history_final_paths(tmp_path, strategy, route, legacy_history_routes):
     from backend.teaching_strategies import get_teaching_prompt, get_teaching_prompt_version
     engine, factory, _ = _db_factory(tmp_path)
     question = {
@@ -3408,8 +3465,8 @@ def test_production_strategy_survives_all_history_final_paths(tmp_path, strategy
 
 @pytest.mark.parametrize("route", ["fixed", "general", "clarify"])
 @pytest.mark.parametrize("stored, effective", [("baseline", "ab"), ("a", "a"), ("b", "b")])
-def test_selected_strategy_on_all_history_final_paths(
-    tmp_path, route, stored, effective
+def test_selected_strategy_on_legacy_history_final_paths(
+    tmp_path, route, stored, effective, legacy_history_routes
 ):
     from backend.teaching_strategies import (
         get_teaching_prompt,

@@ -256,6 +256,19 @@ class MessageTeachingStrategy(Base):
     strategy: Mapped[str] = mapped_column(String(16), nullable=False)
 
 
+class TeachingMemoryRecord(Base):
+    """One auditable retrieval and its model attempts per API teacher input."""
+
+    __tablename__ = "teaching_memory_records"
+    message_id: Mapped[int] = mapped_column(
+        ForeignKey("messages.id", ondelete="CASCADE"), primary_key=True,
+    )
+    source_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    annotation: Mapped[str | None] = mapped_column(Text)
+    retrieval: Mapped[str] = mapped_column(Text, nullable=False)
+    attempts: Mapped[str] = mapped_column(Text, nullable=False)
+
+
 class SchemaMigration(Base):
     __tablename__ = "schema_migrations"
 

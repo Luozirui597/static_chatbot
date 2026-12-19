@@ -726,15 +726,104 @@ def _is_content_only_reply(reply: str) -> bool:
     )
 
 
+def scalar_token(value: str) -> re.Pattern[str]:
+    """Match a complete scalar in teacher text, preserving sign and precision."""
+    return re.compile(r"(?<![a-zA-Z0-9_+−.%-])" + re.escape(value)
+                       + r"(?![a-zA-Z0-9_+−%-]|[.]\d)")
+
+
+def _taught_short_answer(
+    reply: str, current_text: str, evidence_texts: tuple[str, ...], *, verified: bool = False
+) -> bool:
+    """A protected name/code can be the entire answer, leaving no prose."""
+    if verified and re.fullmatch(r"[+−-]?[0-9]{1,18}(?:[.][0-9]{1,18})?", reply.strip()):
+        # Only a renderer-verified scalar. Never match a fractional part,
+        # strip a sign, or use a proposed value from a question.
+        token = scalar_token(reply.strip())
+        return any(token.search(sentence) for source in evidence_texts
+                   for sentence in re.split(r"(?<=[?!。？！])|(?<=[.])(?!\d)|\n", source)
+                   if not sentence.rstrip().endswith(("?", "？")))
+    if not verified and re.search(r"\b(?:explain|describe|why|how|justify|reason|basis)\b|说明|解释|为什么|怎么|依据", current_text, re.I):
+        return False
+    if not verified and not re.search(
+        r"\b(?:what|which|who|where|name|give|repeat|return|recall|state|list|show|tell)\b"
+        r"|什么|哪个|哪儿|哪里|谁|多少|复述|给出|告诉|[?？]", current_text, re.I
+    ):
+        return False
+    match = re.fullmatch(
+        r"(?P<fmt>\*\*|[\x60\"]?)(?P<value>[A-Z][A-Za-z0-9_-]{1,63}(?: [A-Z][A-Za-z0-9_-]{1,63}){0,3}|[0-9]{1,18})"
+        r"(?P=fmt)[.。]?", reply.strip()
+    )
+    if not match:
+        return False
+    value = match["value"]
+    if any(w.lower() in _FUNCTION_WORDS or _non_english_latin([w]) for w in value.split()):
+        return False
+    token = re.compile(r"(?<![A-Za-z0-9_-])" + re.escape(value) + r"(?![A-Za-z0-9_-])")
+    # Exclude the question itself and earlier questions mentioning a candidate.
+    return any(
+        token.search(statement)
+        for source in evidence_texts
+        for statement in re.split(r"(?<=[.?!。？！])|\n", source)
+        if not statement.rstrip().endswith(("?", "？"))
+    )
+
+
+def _taught_english_list(
+    reply: str, current_text: str, evidence_texts: tuple[str, ...], *, verified: bool = False
+) -> bool:
+    """Recognize terse procedure lists, including permutations of a taught list.
+
+    'pour' is also an English verb. Do not exempt prose or remove it from
+    the foreign-language checks. Only one teacher statement can license a list.
+    """
+    if len(reply) > 600:
+        return False
+    if not verified:
+        if not re.search(r"\b(?:steps?|order|checklist|sequence|procedure|list|operations?)\b",
+                         current_text, re.I):
+            return False
+        if re.search(r"\b(?:explain|why|justify|describe)\b", current_text, re.I):
+            return False
+    words = {w.casefold() for w in _WORD_RE.findall(reply)}
+    if words & _NON_ENGLISH_WORDS != {"pour"}:
+        return False
+    separators = r"[,;→\n，、；|/]|->|\band\b" if verified else r"[,;→\n]|->|\band\b"
+    parts = re.split(separators, reply.strip().rstrip("."), flags=re.I)
+    items = []
+    for part in parts:
+        if not part.strip():
+            continue
+        item = re.sub(r"^(?:\d+[.)]|[-*])\s+", "", part.strip()).casefold()
+        if not re.fullmatch(r"[a-z]+(?:[ -][a-z]+){0,5}", item):
+            return False
+        items.append(item)
+    if not 2 <= len(items) <= 20 or len(set(items)) < 2:
+        return False
+    for message in evidence_texts:
+        for statement in re.split(r"(?<=[.?!。？！])|\n", message):
+            if statement.rstrip().endswith(("?", "？")) or re.search(
+                r"\b(?:if|suppose|maybe|whether|withdraw|retract|revoke|not)\b", statement, re.I
+            ):
+                continue
+            if all(re.search(r"(?<![\w-])" + re.escape(item) + r"(?![\w-])", statement, re.I)
+                   for item in items):
+                return True
+    return False
+
+
 def validate_reply_language(
     reply: str,
     *,
     target: str,
     current_text: str,
     evidence_texts: tuple[str, ...] = (),
+    verified_format: str | None = None,
 ) -> None:
     if target not in SUPPORTED:
         raise ValueError("unsupported reply language")
+    if reply.strip().strip("`") == "[inferred]":
+        raise ReplyLanguageMismatchError(target)
     visible = _strip_protected(
         reply, current_text=current_text, evidence_texts=evidence_texts
     )
@@ -754,10 +843,17 @@ def validate_reply_language(
         _strip_non_text(current_text)
     )
 
+    if not natural and _taught_short_answer(
+        reply, current_text, evidence_texts, verified=verified_format == "value"
+    ):
+        return
+
     if target == "en":
         if has_cjk:
             raise ReplyLanguageMismatchError(target)
-        if _non_english_latin(words):
+        if _non_english_latin(words) and not _taught_english_list(
+            reply, current_text, evidence_texts, verified=verified_format == "list"
+        ):
             raise ReplyLanguageMismatchError(target)
         if not natural:
             if has_evidence_quote:

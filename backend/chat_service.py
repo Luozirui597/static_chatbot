@@ -64,7 +64,12 @@ from backend.programmatic_history.service import (
     ProgrammaticHistoryTimeout,
 )
 from backend.general_history.service import GeneralHistoryService
+from backend.teaching_actions import TeachingTurn
+from backend.teaching_memory import MemoryTrace, extend_history
+from backend.teaching_followups import Dialogue, FollowUps
 from backend.teaching_strategies import (
+    API_ACTION_PROMPT,
+    PRODUCTION_TEACHING_STRATEGIES,
     TEACHING_STRATEGIES, get_teaching_prompt, get_teaching_prompt_version,
     is_valid_teaching_strategy,
 )
@@ -74,12 +79,17 @@ from backend.teaching_strategies import (
 # ---------------------------------------------------------------------------
 
 MAX_HISTORY_MESSAGES = 20
-"""Maximum number of *previous* messages sent to the LLM as context.
+"""Default number of previous stored messages considered for context.
 
 The current user message and the system prompt are NOT counted toward
 this limit.  The database always stores every message regardless of
 this window.
 """
+
+
+# Ordinary API teaching in A, B and A+B keeps 100 complete prior exchanges.
+# Count stored rows before filtering out assistant replies.
+API_TEACHING_HISTORY_MESSAGES = 200
 
 
 logger = logging.getLogger(__name__)
@@ -211,7 +221,7 @@ def _project_history_for_mode(
 
 
 def _serialize_receive_teaching_history(
-    history_rows: Sequence[Message],
+    history_rows: Sequence[Message], dialogue: Dialogue = Dialogue(),
 ) -> str:
     """Serialize projected Receive history as one JSON background block.
 
@@ -231,6 +241,9 @@ def _serialize_receive_teaching_history(
             for index, message in enumerate(history_rows, start=1)
         ],
     }
+    references = dialogue.context()
+    if references:
+        payload["follow_up"] = references
     return json.dumps(
         payload,
         ensure_ascii=False,
@@ -244,6 +257,7 @@ async def _generate_reply_for_mode(
     messages: list[LLMMessage],
     interaction_mode: str,
     profile_kind: str,
+    memory: MemoryTrace | None = None,
 ) -> str:
     """Call the model, adding low-randomness only for local Receive.
 
@@ -258,6 +272,12 @@ async def _generate_reply_for_mode(
             messages,
             temperature=0.0,
         )
+    if memory is not None:
+        diagnostics = LLMCallDiagnostics()
+        try:
+            return await llm_client.generate(messages, diagnostics=diagnostics)
+        finally:
+            memory.record_attempt(diagnostics)
     return await llm_client.generate(messages)
 
 
@@ -469,6 +489,7 @@ class ChatService:
         self._general_history = general_history
         self._frozen_receive_teaching_policy = frozen_receive_teaching_policy
         self._receive_teaching_strategies = receive_teaching_strategies
+        self._follow_ups = FollowUps()
 
     # -- helpers ------------------------------------------------------------
 
@@ -704,12 +725,17 @@ class ChatService:
                 if interaction_mode == RECEIVE_TEACHING_MODE and frozen_policy is None
                 else None
             )
+            api_actions = (
+                profile.kind == "api" and effective_teaching_strategy in PRODUCTION_TEACHING_STRATEGIES
+            )
             if frozen_policy is not None:
                 system_prompt = frozen_policy.system_prompt
                 prompt_version = frozen_policy.prompt_version
             elif interaction_mode == RECEIVE_TEACHING_MODE and effective_teaching_strategy != "baseline":
                 system_prompt = get_teaching_prompt(effective_teaching_strategy)
-                prompt_version = get_teaching_prompt_version(effective_teaching_strategy)
+                prompt_version = get_teaching_prompt_version(
+                    effective_teaching_strategy, api_actions=api_actions
+                )
             else:
                 system_prompt = get_system_prompt_for_mode(interaction_mode)
                 prompt_version = get_prompt_version_for_mode(interaction_mode)
@@ -733,12 +759,13 @@ class ChatService:
             english_with_chinese_teaching = False
             language_history_rows: list[Message] = []
             if interaction_mode == RECEIVE_TEACHING_MODE and frozen_policy is None:
+                history_limit = API_TEACHING_HISTORY_MESSAGES if api_actions else MAX_HISTORY_MESSAGES
                 language_history_rows = list(
                     db.execute(
                         select(Message)
                         .where(Message.session_id == chat_session.id)
                         .order_by(Message.id.desc())
-                        .limit(MAX_HISTORY_MESSAGES)
+                        .limit(history_limit)
                     ).scalars().all()
                 )
                 teacher_history = tuple(
@@ -751,6 +778,9 @@ class ChatService:
                     and any(row.role == "assistant" for row in language_history_rows)
                     and any(map(contains_han_text, teacher_history))
                 )
+                if api_actions:
+                    system_prompt = get_teaching_prompt(effective_teaching_strategy, api_actions=True)
+                    system_prompt += "\n" + API_ACTION_PROMPT
                 if english_with_chinese_teaching:
                     system_prompt += (
                         "\nFor a brief follow-up such as 'why?', explain the result of "
@@ -805,6 +835,10 @@ class ChatService:
                 db.rollback()
                 raise
 
+            # History tools may supply sources to the three API strategies,
+            # never final answers that bypass the ordinary action validator.
+            memory = MemoryTrace(session_id, saved_user_message_id, content) if api_actions else None
+
             # -- Phase 2: optional programmatic history + generation -----
             programmatic_messages: list[LLMMessage] | None = None
             programmatic_retrieval_count = 0
@@ -814,14 +848,14 @@ class ChatService:
                 # must never claim that the user message was rolled back.
                 programmatic_result = None
                 applicability = None
-                if self._programmatic_history is not None:
+                if not api_actions and self._programmatic_history is not None:
                     applicability = self._programmatic_history.applicability_reason(
                         db, profile=profile, interaction_mode=interaction_mode
                     )
                 fixed_plan = None
                 fixed_relation = False
                 general_applicability = None
-                if self._general_history is not None:
+                if not api_actions and self._general_history is not None:
                     general_applicability = (
                         self._general_history.applicability_reason(
                             db,
@@ -1220,6 +1254,7 @@ class ChatService:
                         )
                     except Exception:
                         pass
+                dialogue = Dialogue()
                 if programmatic_messages is None:
                     # Ordinary path: reuse the pre-save window when available.
                     if language_target is not None:
@@ -1236,10 +1271,20 @@ class ChatService:
                         )
                         history_rows = list(db.execute(stmt).scalars().all())
                     history_rows.reverse()
+                    if api_actions and general_answer is None:
+                        dialogue = self._follow_ups.read(
+                            session_id, history_rows, effective_teaching_strategy, user_message.content
+                        )
                     projected_history_rows = _project_history_for_mode(
                         history_rows,
                         interaction_mode=interaction_mode,
                     )
+                    if memory is not None:
+                        projected_history_rows, dialogue = await extend_history(
+                            db, memory, history_rows, projected_history_rows, dialogue,
+                            window=API_TEACHING_HISTORY_MESSAGES,
+                        )
+                        teacher_history = tuple(m.content for m in projected_history_rows)
                     llm_messages = [
                         {"role": "system", "content": system_prompt},
                     ]
@@ -1250,7 +1295,7 @@ class ChatService:
                         llm_messages.append({
                             "role": "user",
                             "content": _serialize_receive_teaching_history(
-                                projected_history_rows
+                                projected_history_rows, dialogue
                             ),
                         })
                     else:
@@ -1292,12 +1337,14 @@ class ChatService:
                         raise
                 else:
                     reply = await _generate_reply_for_mode(
+                        memory=memory,
                         llm_client=llm_client,
                         messages=llm_messages,
                         interaction_mode=interaction_mode,
                         profile_kind=profile.kind,
                     )
 
+                turn = None
                 # Validate reply — empty or blank is an error
                 if not reply or not reply.strip():
                     raise LLMInvalidResponseError(
@@ -1309,11 +1356,53 @@ class ChatService:
                     evidence = _language_evidence_texts(
                         llm_messages, current_content=user_message.content
                     )
+                    if api_actions and general_answer is None and programmatic_messages is None:
+                        turn = TeachingTurn(
+                            strategy=effective_teaching_strategy,
+                            language=language_target,
+                            current=user_message.content,
+                            history=teacher_history,
+                            dialogue=dialogue,
+                            require_intent=True,
+                        )
+                    if turn is not None and turn.needs_ack_metadata(reply):
+                        # Retry only the missing annotation, with exactly the
+                        # original teacher context. Account for both calls.
+                        repair_prompt = system_prompt + (
+                            "\nYour acknowledgment omitted intent. Reclassify the current "
+                            "teacher input. For an acknowledgment return both the full "
+                            "intent object and action=ack. Distinguish actual teaching "
+                            "from a request, hypothetical, correction, or withdrawal. "
+                            "If uncertain use hold. Do not answer or ask a question."
+                        )
+                        try:
+                            repaired = await _generate_reply_for_mode(
+                                memory=memory, llm_client=llm_client, interaction_mode=interaction_mode,
+                                profile_kind=profile.kind,
+                                messages=[{"role": "system", "content": repair_prompt}, *llm_messages[1:]],
+                            )
+                        except LLMError:
+                            logger.warning("teaching_ack_retry_failed message_id=%s", saved_user_message_id)
+                        else:
+                            if repaired and turn.repaired_ack(repaired):
+                                reply = repaired
                     for attempt in range(2):
                         try:
+                            if turn is not None:
+                                # Plain malformed output must not hide a wrong-language
+                                # failure behind a localized abstention.
+                                if not reply.lstrip().startswith(("{", "```")):
+                                    validate_reply_language(
+                                        reply, target=language_target,
+                                        current_text=user_message.content, evidence_texts=evidence,
+                                    )
+                                reply = turn.render(reply)
+                                if turn.intent and turn.intent.teaching:
+                                    evidence = (*evidence, turn.intent.teaching)
                             validate_reply_language(
                                 reply, target=language_target,
                                 current_text=user_message.content, evidence_texts=evidence,
+                                verified_format=turn.verified_format if turn else None,
                             )
                             break
                         except ReplyLanguageMismatchError as exc:
@@ -1331,6 +1420,7 @@ class ChatService:
                                 "names or their established variables throughout."
                             )
                             reply = await _generate_reply_for_mode(
+                                memory=memory,
                                 llm_client=llm_client, interaction_mode=interaction_mode,
                                 profile_kind=profile.kind,
                                 messages=[{"role": "system", "content": retry_prompt}, *llm_messages[1:]],
@@ -1350,9 +1440,15 @@ class ChatService:
                     prompt_version_snapshot=prompt_version,
                 )
                 db.add(assistant_message)
+                if memory is not None:
+                    db.add(memory.record(turn.intent if turn is not None else None))
                 chat_session.updated_at = utc_now()
                 db.commit()
                 db.refresh(assistant_message)
+                if turn is not None and turn.intent is not None:
+                    self._follow_ups.record(session_id, saved_user_message_id, turn.intent)
+                if turn is not None and turn.question is not None:
+                    self._follow_ups.remember(session_id, assistant_message.id, turn.question)
 
                 return user_message, assistant_message
             except LLMError as exc:
@@ -1368,12 +1464,16 @@ class ChatService:
                     db.rollback()
                 except Exception:
                     pass
+                if memory is not None:
+                    memory.failed(db)
                 raise
             except Exception:
                 try:
                     db.rollback()
                 except Exception:
                     pass
+                if memory is not None:
+                    memory.failed(db)
                 raise
 
 
@@ -1396,6 +1496,7 @@ class ChatService:
                     session.teaching_strategy = strategy
                     session.updated_at = utc_now()
                     db.commit()
+                    self._follow_ups.clear(session_id)
                     db.refresh(session)
                 return session
             except Exception:
@@ -1459,6 +1560,7 @@ class ChatService:
                 db.refresh(chat_session)
                 db.refresh(event)
                 db.commit()
+                self._follow_ups.clear(session_id)
 
                 return chat_session, event
             except Exception:
@@ -1494,6 +1596,7 @@ class ChatService:
                 raise SessionNotFoundError(session_id)
             db.delete(chat_session)
             db.commit()
+            self._follow_ups.clear(session_id)
 
     async def rename_session(
         self, session_id: int, title: str, db: Session,
@@ -1672,6 +1775,7 @@ class ChatService:
                 db.flush()
                 db.refresh(chat_session)
                 db.commit()
+                self._follow_ups.clear(session_id)
             except Exception:
                 db.rollback()
                 raise
