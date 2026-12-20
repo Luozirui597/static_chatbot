@@ -360,6 +360,32 @@ def _unmarked_list(text: str) -> str:
     return "\n".join(items)
 
 
+def _independent_scope(scope: str, sentence: str) -> bool:
+    """Reject a detached consequence or condition even on reader agreement."""
+    if not scope or scope not in sentence or sentence.count(scope) != 1:
+        return False
+    prefix, _, suffix = sentence.partition(scope)
+    # A statement boundary alone is not a license to drop a governing clause.
+    if prefix.strip() and not re.search(r"[,，:：]\s*$", prefix):
+        return False
+    if (_CONDITIONAL.search(prefix) or _RETIRED.search(prefix)
+            or re.search(r"\b(?:if|unless|assuming|suppose|provided|not|never|maybe)\b"
+                         r"|如果|假设|假如|并非|否认|可能|若", prefix, re.I)):
+        return False
+    if suffix.strip(" .。"):
+        # Include all intervening material, up to the next coordinated clause,
+        # when looking for a trailing qualifier that could still govern scope.
+        boundary = re.search(r"(?:[,，]\s*|\s+)(?:而且|并且|而|但是|但|不过|另外|"
+                             r"(?:and|but|while|whereas)\b)", suffix, re.I)
+        if not boundary:
+            return False
+        tail = suffix[:boundary.start()]
+        if (_CONDITIONAL.search(tail) or _RETIRED.search(tail)
+                or re.search(r"\b(?:if|not|unless|except)\b|假如|如果|并非|除外", tail, re.I)):
+            return False
+    return True
+
+
 def _direct_source(claim: str, sources: list[str], statements: list[str]) -> str | None:
     """Keep the containing statement: a substring can hide a condition or denial."""
     if len(_compact(claim)) < 2 and not (contains_han_text(claim) or claim.isdigit()):
@@ -508,6 +534,7 @@ class TeachingTurn:
     require_intent: bool = False
     intent: Intent | None = field(default=None, init=False)
     verified_format: str | None = field(default=None, init=False)
+    reviewed_scope: tuple[str, str] | None = field(default=None, init=False)
     question: Question | None = field(default=None, init=False)
 
     @property
@@ -912,6 +939,15 @@ class TeachingTurn:
                     return value
                 break
         direct = self._supported(claim, sources, statements)
+        if not direct and self.reviewed_scope:
+            scope, answer = self.reviewed_scope
+            # The independently read passage and the candidate citation must
+            # overlap on the answer in the same full teacher statement.
+            if (_compact(claim) == _compact(answer)
+                    and any(_independent_scope(scope, s) and any((q in scope or scope in q)
+                            and q in s and _mentions(q, claim) for q in sources)
+                            for s in statements)):
+                direct = _direct_source(claim, [scope], [scope])
         if direct:
             if data.get("cite") is True:
                 return self.say(f'You taught me: “{direct}”', f'你教过我：“{direct}”')

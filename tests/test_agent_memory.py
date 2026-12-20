@@ -229,3 +229,84 @@ def test_default_web_api_and_explicit_session(lab, monkeypatch):
     create("session")
     assert http.post("/api/sessions", json={"memory_mode": "invalid"}).status_code == 422
     assert http.post("/api/sessions", json={"memory_mode": "disabled", "agent_id": 1}).status_code == 409
+
+
+@pytest.fixture
+def structured(lab, monkeypatch):
+    from backend.knowledge.grounding import EXTRACT, REVIEW
+    monkeypatch.setattr(config, "TEACHING_ENGINE", "v7")
+    model = lab[3]
+    model.units = []
+    model.read = {}
+    normal = model.generate
+
+    async def generate(messages, **kw):
+        prompt = messages[0]["content"]
+        if prompt in (EXTRACT, REVIEW):
+            model.calls.append(messages)
+            return json.dumps({"units": model.units} if prompt == EXTRACT else model.read)
+        return await normal(messages, **kw)
+
+    monkeypatch.setattr(model, "generate", generate)
+    return lab
+
+
+@pytest.mark.parametrize("arm", ["a", "b", "ab"])
+@pytest.mark.parametrize("mode", ["agent", "session", "disabled"])
+def test_v7_scope_matrix(structured, arm, mode):
+    http, create, send, model, factory, restart = structured
+    a, b = create(mode), create(mode)
+    for sid in (a, b):
+        http.patch(f"/api/sessions/{sid}/teaching-strategy",
+                   json={"teaching_strategy": arm}).raise_for_status()
+    send(a, FACT, "teach")
+    model.read = dict(answer="ZEL42", quote=FACT, direct=True, qualified=False)
+    for sid, allowed in ((a, mode != "disabled"), (b, mode == "agent")):
+        assert (send(sid) == "ZEL42") == allowed
+    msg = http.get(f"/api/sessions/{a}/messages").json()[0]
+    assert "-v7.0" in msg["prompt_version_snapshot"]
+    with factory() as db:
+        details = json.loads(db.get(TeachingMemoryRecord, msg["id"]).retrieval)
+        assert details["engine"] == "v7"
+        if mode == "disabled":
+            assert "units" not in details
+            assert len(model.calls) == 3
+
+
+@pytest.mark.parametrize("withdraw", [False, True])
+def test_partial_edit_after_restart(structured, withdraw):
+    http, create, send, model, factory, restart = structured
+    a, b = create(), create()
+    neighbor = "Rain falls at dusk"
+    first = "The museum code is ZEL42"
+    lesson = first + ", and " + neighbor + "."
+    model.units = [
+        dict(quote=first, subject="museum", relation="code", value="ZEL42", qualified=False),
+        dict(quote=neighbor, subject="Rain", relation="falls at", value="dusk", qualified=False)]
+    send(a, lesson, "teach")
+    restart()
+    update = "I withdraw ZEL42." if withdraw else "Replace ZEL42 with CRANE."
+    send(b, update, "withdraw" if withdraw else "correct", retired="ZEL42",
+         replacement="" if withdraw else "CRANE")
+    restart()
+    for sid in [a, create()]:
+        model.read = dict(answer="dusk", quote=neighbor, direct=True, qualified=False)
+        assert send(sid, "When does rain fall?", value="dusk", source=neighbor) == "dusk"
+        assert lesson not in json.dumps(model.calls[-1])
+    if not withdraw:
+        model.read = dict(answer="CRANE", quote=update, direct=True, qualified=False)
+        assert send(a, value="CRANE", source=update) == "CRANE"
+    items = http.get("/api/agents/1/memory").json()
+    assert items[-1]["text"] == neighbor
+
+
+def test_unresolved_change_never_claims_success(structured):
+    http, create, send, model, *_ = structured
+    source = FACT + " The hall is open."
+    a = create()
+    send(a, source, "teach")
+    reply = send(create(), "Replace ZEL42 with FLY.", "correct", retired="ZEL42", replacement="FLY")
+    assert reply == "I can't confirm that yet."
+    rows = http.get("/api/agents/1/memory").json()
+    assert [row["status"] for row in rows] == ["unresolved", "active"]
+    assert rows[1]["text"] == source

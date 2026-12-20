@@ -1,0 +1,12 @@
+{"case": "D01a", "call": 1, "model": "deepseek-v4-flash", "ms": 977, "review": "{\"direct\":true,\"quote\":\"岩历的第一位编纂人是苏翎。\",\"answer\":\"苏翎\",\"qualified\":false}"}
+{"case": "D01b", "call": 2, "model": "deepseek-v4-flash", "ms": 709, "review": "{\"direct\":true,\"quote\":\"岩历的第一位编纂人是苏翎\",\"answer\":\"苏翎\",\"qualified\":false}"}
+{"case": "D02a", "call": 3, "model": "deepseek-v4-flash", "ms": 764, "review": "{\"direct\":true,\"quote\":\"The emitter writes to Rune\",\"answer\":\"Rune\",\"qualified\":false}"}
+{"case": "D02b", "call": 4, "model": "deepseek-v4-flash", "ms": 1007, "review": "{\"direct\":true,\"quote\":\"The emitter writes to Wax\",\"answer\":\"Wax\",\"qualified\":false}"}
+{"case": "D03a", "call": 5, "model": "deepseek-v4-flash", "ms": 759, "review": "{\"direct\":true,\"quote\":\"河流流向北方。\",\"answer\":\"北方\",\"qualified\":false}"}
+{"case": "D03b", "call": 6, "model": "deepseek-v4-flash", "ms": 720, "review": "{\"direct\":false,\"quote\":\"\",\"answer\":\"\",\"qualified\":false}"}
+{"case": "D04a", "call": 7, "model": "deepseek-v4-flash", "ms": 619, "review": "{\"direct\":true,\"quote\":\"The group plays the viola, not the harp.\",\"answer\":\"viola\",\"qualified\":false}"}
+{"case": "D04b", "call": 8, "model": "deepseek-v4-flash", "ms": 1036, "review": "{\"direct\":true,\"quote\":\"The group plays the harp, not the viola.\",\"answer\":\"the harp\",\"qualified\":false}"}
+{"case": "D05a", "call": 9, "model": "deepseek-v4-flash", "ms": 726, "review": "{\"direct\":true,\"quote\":\"小梨的咕灯会唱歌。\",\"answer\":\"唱歌\",\"qualified\":false}"}
+{"case": "D05b", "call": 10, "model": "deepseek-v4-flash", "ms": 957, "review": "{\"direct\":false,\"quote\":\"\",\"answer\":\"\",\"qualified\":false}"}
+{"case": "D06a", "call": 11, "model": "deepseek-v4-flash", "ms": 814, "review": "{\"direct\":true,\"quote\":\"First fold the sheet, then seal the edge.\",\"answer\":\"fold the sheet\",\"qualified\":false}"}
+{"case": "D06b", "call": 12, "model": "deepseek-v4-flash", "ms": 646, "review": "{\"direct\":true,\"quote\":\"First seal the edge, then fold the sheet.\",\"answer\":\"seal the edge\",\"qualified\":false}"}

@@ -40,6 +40,7 @@ from backend.interaction_modes import (
 )
 from backend.models import ChatSession, Message, ModeSwitchEvent, SessionMemory, LearnerAgent, MessageMemory, utc_now
 from backend import agent_memory, config
+from backend.knowledge import grounding
 from backend.reply_language import (
     CLARIFY_PROMPT_VERSION,
     ReplyLanguageInputError,
@@ -851,6 +852,10 @@ class ChatService:
                     prompt_version, language_target
                 )
 
+            structured = api_actions and config.TEACHING_ENGINE == "v7"
+            if structured:
+                prompt_version = prompt_version.replace("-v6.0", "-v7.0")
+
             # -- Determine whether this is the first user message --------
             existing_user_msg_count = db.execute(
                 select(func.count()).select_from(Message).where(
@@ -896,6 +901,13 @@ class ChatService:
 
             if memory is not None:
                 memory.lookup.update(memory_mode=mode, agent_id=assignment.agent_id if assignment else None)
+            async def ask_reader(messages):
+                return await _generate_reply_for_mode(
+                    memory=memory, llm_client=llm_client, messages=messages,
+                    interaction_mode=interaction_mode, profile_kind=profile.kind)
+
+            if structured:
+                memory.lookup["engine"] = "v7"
             # -- Phase 2: optional programmatic history + generation -----
             programmatic_messages: list[LLMMessage] | None = None
             programmatic_retrieval_count = 0
@@ -1458,7 +1470,10 @@ class ChatService:
                                         reply, target=language_target,
                                         current_text=user_message.content, evidence_texts=evidence,
                                     )
-                                reply = turn.render(reply)
+                                if structured:
+                                    reply = await grounding.review(turn, reply, ask_reader, memory.lookup)
+                                else:
+                                    reply = turn.render(reply)
                                 if turn.intent and turn.intent.teaching:
                                     evidence = (*evidence, turn.intent.teaching)
                             validate_reply_language(
@@ -1488,6 +1503,22 @@ class ChatService:
                                 messages=[{"role": "system", "content": retry_prompt}, *llm_messages[1:]],
                             )
 
+                units = [] if structured else None
+                if (structured and turn and turn.intent and not disabled
+                        and turn.intent.update == "teach" and turn.intent.teaching
+                        and reply != turn.hold and agent_memory.eligible(turn.intent.teaching)):
+                    lesson = turn.intent.teaching
+                    try:
+                        raw = await ask_reader(grounding.messages(grounding.EXTRACT, lesson=lesson))
+                        parsed = grounding.align(lesson, raw)
+                    except LLMError:
+                        parsed = None
+                    # Invalid analysis never creates synthetic evidence. Preserve
+                    # the source for direct reading, disable unsafe partial edits.
+                    units = parsed or []
+                    memory.lookup["extraction"] = "parsed" if units else "source_only"
+                    memory.lookup["units"] = units
+
                 # Save assistant message with the SAME captured snapshot
                 # triple as the user message — never re-resolved.
                 assistant_message = Message(
@@ -1506,7 +1537,11 @@ class ChatService:
                 if memory is not None:
                     intent = turn.intent if turn is not None and not disabled else None
                     if shared and intent and reply != turn.hold:
-                        entry = agent_memory.learn(db, assignment.agent_id, user_message, intent)
+                        entry = agent_memory.learn(db, assignment.agent_id, user_message, intent, units=units)
+                        if (structured and intent.update in ("correct", "withdraw", "reorder")
+                                and (entry is None or entry.status not in ("active", "withdrawn"))):
+                            assistant_message.content = reply = turn.hold
+                            intent = None
                         if entry is not None:
                             db.flush()
                             memory.lookup.update(written_id=entry.id, written_status=entry.status)
@@ -1514,7 +1549,8 @@ class ChatService:
                 chat_session.updated_at = utc_now()
                 db.commit()
                 db.refresh(assistant_message)
-                if not disabled and turn is not None and turn.intent is not None:
+                if (not disabled and turn is not None and turn.intent is not None
+                        and (not structured or reply != turn.hold)):
                     self._follow_ups.record(session_id, saved_user_message_id, turn.intent)
                 if not disabled and turn is not None and turn.question is not None:
                     self._follow_ups.remember(session_id, assistant_message.id, turn.question)

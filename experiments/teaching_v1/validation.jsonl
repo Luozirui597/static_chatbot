@@ -1,0 +1,16 @@
+{"case": "V01a", "call": 1, "model": "deepseek-v4-flash", "ms": 574, "review": "{\"direct\":true,\"quote\":\"银汐台由叶舟主持\",\"answer\":\"叶舟\",\"qualified\":false}"}
+{"case": "V01b", "call": 2, "model": "deepseek-v4-flash", "ms": 644, "review": "{\"direct\":true,\"quote\":\"银汐台由叶舟主持\",\"answer\":\"叶舟\",\"qualified\":false}"}
+{"case": "V02a", "call": 3, "model": "deepseek-v4-flash", "ms": 699, "review": "{\"direct\":true,\"quote\":\"Nori defeated Sable in the opening round\",\"answer\":\"Nori\",\"qualified\":false}"}
+{"case": "V02b", "call": 4, "model": "deepseek-v4-flash", "ms": 553, "review": "{\"direct\":true,\"quote\":\"Sable defeated Nori in the opening round\",\"answer\":\"Sable\",\"qualified\":false}"}
+{"case": "V03a", "call": 5, "model": "deepseek-v4-flash", "ms": 744, "review": "{\"direct\":false,\"quote\":\"\",\"answer\":\"\",\"qualified\":false}"}
+{"case": "V03b", "call": 6, "model": "deepseek-v4-flash", "ms": 862, "review": "{\"direct\":true,\"quote\":\"该实验已经证实，延长休息会改善记忆。\",\"answer\":\"记忆\",\"qualified\":false}"}
+{"case": "V04a", "call": 7, "model": "deepseek-v4-flash", "ms": 2658, "review": "{\"direct\":true,\"quote\":\"The thistle grows beside a pond. Its seeds are copper\",\"answer\":\"copper\",\"qualified\":false}"}
+{"case": "V04b", "call": 8, "model": "deepseek-v4-flash", "ms": 593, "review": "{\"direct\":true,\"quote\":\"The violet leaves of the thistle shade its copper seeds.\",\"answer\":\"copper\",\"qualified\":false}"}
+{"case": "V05a", "call": 9, "model": "deepseek-v4-flash", "ms": 808, "review": "{\"direct\":true,\"quote\":\"因为山路积雪\",\"answer\":\"山路积雪\",\"qualified\":false}"}
+{"case": "V05b", "call": 10, "model": "deepseek-v4-flash", "ms": 628, "review": "{\"direct\":true,\"quote\":\"班车之所以绕道海湾，是因为山路积雪\",\"answer\":\"山路积雪\",\"qualified\":false}"}
+{"case": "V06a", "call": 11, "model": "deepseek-v4-flash", "ms": 599, "review": "{\"direct\":false,\"quote\":\"\",\"answer\":\"\",\"qualified\":false}"}
+{"case": "V06b", "call": 12, "model": "deepseek-v4-flash", "ms": 1173, "review": "{\"direct\":true,\"quote\":\"This parcel was granted entry.\",\"answer\":\"granted entry\",\"qualified\":false}"}
+{"case": "V07a", "call": 13, "model": "deepseek-v4-flash", "ms": 1366, "review": "{\"direct\":true,\"quote\":\"在这套模型中，正电荷相互吸引\",\"answer\":\"相互吸引\",\"qualified\":false}"}
+{"case": "V07b", "call": 14, "model": "deepseek-v4-flash", "ms": 920, "review": "{\"direct\":true,\"quote\":\"在这套模型中，正电荷相互排斥\",\"answer\":\"相互排斥\",\"qualified\":false}"}
+{"case": "V08a", "call": 15, "model": "deepseek-v4-flash", "ms": 597, "review": "{\"direct\":true,\"quote\":\"Lira performs on Monday.\",\"answer\":\"Monday\",\"qualified\":false}"}
+{"case": "V08b", "call": 16, "model": "deepseek-v4-flash", "ms": 552, "review": "{\"direct\":false,\"quote\":\"\",\"answer\":\"\",\"qualified\":false}"}

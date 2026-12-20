@@ -7,7 +7,14 @@ JavaScript frontend.
 
 [通用教学理解基准 v1 · 材料、来源与评分](docs/benchmarks/teaching-v1/README.md)
 
+[正式网页测试操作单](docs/benchmarks/WEB.md) · [V7 实现和限制](docs/updates/2026-12-21.md)
+
 ## What changed in this branch
+
+`feature/general-knowledge-v7` adds optional exact source spans, conservative
+partial edits for agent memory and a separate model reading for single-answer
+recall. Set `TEACHING_ENGINE=v7` before startup in a separate database.
+This uses additional API calls. V6 remains the default for existing studies.
 
 `feature/agent-memory` extends V6 (`bb7ebe3`). Choose **Memory for new chats**
 before clicking **+ New Chat**. The current chat retains its original assignment.

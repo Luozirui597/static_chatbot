@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 from backend import config
 from backend.agent_memory import default_agent, eligible, invalidate_context, learn
 from backend.database import get_db
+from backend.knowledge.units import visible_text
 from backend.models import AgentKnowledge as Fact, LearnerAgent, Message, SessionMemory
 from backend.teaching_intent import Intent
 
@@ -74,7 +75,7 @@ def memory_routes(service):
         rows = db.scalars(select(Fact).where(
             Fact.agent_id == agent_id, Fact.status.notin_(["forgotten", "reset"])
         ).order_by(Fact.id.desc()))
-        return [dict(id=x.id, text=x.content, status=x.status, kind=x.kind,
+        return [dict(id=x.id, text=visible_text(x), status=x.status, kind=x.kind,
                      session_id=x.source_session_id, message_id=x.source_message_id,
                      origin=x.origin, learned_at=x.learned_at) for x in rows]
 

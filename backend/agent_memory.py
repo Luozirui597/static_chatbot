@@ -10,6 +10,7 @@ from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.orm import Session
 
 from backend.general_history.anchors import anchor_matches, anchor_weight
+from backend.knowledge.units import retire, visible_text
 from backend.models import AgentKnowledge as Fact, LearnerAgent, Message, SessionMemory
 from backend.teaching_followups import Dialogue, polarity
 from backend.teaching_intent import Intent
@@ -61,7 +62,7 @@ def _slot(text: str) -> tuple[str, str]:
 
 
 def _matches_edit(fact: Fact, event: Intent) -> bool:
-    text = fact.content.casefold().strip(" .。")
+    text = visible_text(fact).casefold().strip(" .。")
     old = event.retired.strip(" .。").casefold()
     scope = event.scope.strip().casefold()
     if not old and not scope:
@@ -74,7 +75,7 @@ def _matches_edit(fact: Fact, event: Intent) -> bool:
 
 
 def learn(db: Session, agent_id: int, message: Message, intent: Intent | None,
-          *, origin: str = "api") -> Fact | None:
+          *, origin: str = "api", units: list[dict] | None = None) -> Fact | None:
     """Run in the reply transaction. Never store the assistant's candidate."""
     if (message.role != "user" or message.interaction_mode_snapshot != "receive_teaching"
             or not intent or intent.update not in ("teach", "correct", "withdraw", "reorder")
@@ -86,9 +87,22 @@ def learn(db: Session, agent_id: int, message: Message, intent: Intent | None,
         Fact.agent_id == agent_id, Fact.status.in_(("active", "conflict")))))
     status = "active"
     key, value = _slot(text)
+    if units and len(units) > 1:
+        # Single-assignment recognition cannot bind a multi-fact parent.
+        key, value = "", ""
     if intent.update in ("correct", "withdraw", "reorder"):
         matches = [f for f in current if _matches_edit(f, intent)]
-        if not matches or (len(matches) > 1 and not intent.scope and
+        if units is not None:
+            if (intent.update == "reorder" or len(matches) != 1
+                    or matches[0].status != "active"
+                    or not retire(matches[0], intent, message.id)):
+                status = "unresolved"
+            elif intent.update == "withdraw":
+                status = "withdrawn"
+            else:
+                key = json.loads(matches[0].annotation).get("key", "")
+                value = intent.replacement.casefold()
+        elif not matches or (len(matches) > 1 and not intent.scope and
                            len({f.content for f in matches}) > 1):
             # An ambiguous edit cannot silently discard unrelated memories.
             status = "unresolved"
@@ -119,7 +133,7 @@ def learn(db: Session, agent_id: int, message: Message, intent: Intent | None,
     entry = Fact(agent_id=agent_id, source_session_id=message.session_id,
                  source_message_id=message.id, learned_at=message.created_at,
                  content=text, kind=_kind(text), status=status, origin=origin,
-                 annotation=json.dumps(dict(update=intent.update, retired=intent.retired,
+                 annotation=json.dumps(dict(update=intent.update, retired=intent.retired, units=units or [],
                      replacement=intent.replacement, scope=intent.scope, key=key, value=value)))
     db.add(entry)
     return entry
@@ -127,7 +141,7 @@ def learn(db: Session, agent_id: int, message: Message, intent: Intent | None,
 
 def _event(item: Fact) -> Intent:
     data = json.loads(item.annotation)
-    return Intent("none", "", data["update"], item.content, True, True,
+    return Intent("none", "", data["update"], visible_text(item), True, True,
                   retired=data["retired"], replacement=data["replacement"], scope=data["scope"])
 
 
@@ -135,9 +149,11 @@ def visible_rows(db: Session, binding: SessionMemory, rows: list[Message]) -> li
     """Keep local questions for conversational context, never resurrect retired facts."""
     if not rows:
         return []
-    hidden = set(db.scalars(select(Fact.source_message_id).where(
+    local = db.scalars(select(Fact).where(
         Fact.agent_id == binding.agent_id, Fact.source_session_id == binding.session_id,
-        Fact.status != "active", Fact.source_message_id.in_([m.id for m in rows]))))
+        Fact.source_message_id.in_([m.id for m in rows])))
+    hidden = {item.source_message_id for item in local
+              if item.status != "active" or json.loads(item.annotation).get("partial")}
     return [m for m in rows if m.id > binding.cutoff and m.id not in hidden
             and m.interaction_mode_snapshot == "receive_teaching"]
 
@@ -154,7 +170,7 @@ def add_agent_context(db: Session, binding: SessionMemory, trace: MemoryTrace,
     for fact in facts:
         if fact.source_session_id == binding.session_id and fact.source_message_id in local_ids:
             continue
-        search = fact.content + " " + json.loads(fact.annotation).get("key", "")
+        search = visible_text(fact) + " " + json.loads(fact.annotation).get("key", "")
         score = sum(anchor_weight(a) for a in anchors if anchor_matches(search, a))
         # Retain a small recency fallback for short questions and unseen synonyms.
         if score or len(ranked) < _MAX_SOURCES:
@@ -164,9 +180,10 @@ def add_agent_context(db: Session, binding: SessionMemory, trace: MemoryTrace,
     for score, _, fact in sorted(ranked, reverse=True):
         if len(chosen) == _MAX_SOURCES:
             break
-        if len(fact.content) <= budget:
+        cost = len(visible_text(fact))
+        if 0 < cost <= budget:
             chosen.append(fact)
-            budget -= len(fact.content)
+            budget -= cost
     chosen.sort(key=lambda f: f.id)
     trace.lookup.update(
         status="agent_retrieved" if chosen else "within_window",
@@ -179,7 +196,7 @@ def add_agent_context(db: Session, binding: SessionMemory, trace: MemoryTrace,
         answers=tuple(replace(a, index=a.index+n) for a in dialogue.answers),
         intents=tuple((i, _event(f)) for i, f in enumerate(chosen, 1))
                 + tuple((i+n, v) for i, v in dialogue.intents))
-    return [_Excerpt(f.content) for f in chosen] + recent, shifted
+    return [_Excerpt(visible_text(f)) for f in chosen] + recent, shifted
 
 
 def invalidate_context(db: Session, agent_id: int) -> None:

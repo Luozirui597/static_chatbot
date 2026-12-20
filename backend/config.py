@@ -107,3 +107,9 @@ MEMORY_ADMIN_ENABLED = _admin_setting == "true"
 def locked_learner_id() -> int | None:
     """One participant per experiment database, using the default learner."""
     return 1 if MEMORY_MODE == "agent" and not MEMORY_ADMIN_ENABLED else None
+
+
+# V7 is opt-in until paired evaluation is complete. Never silently switch a study.
+TEACHING_ENGINE = os.getenv("TEACHING_ENGINE", "v6").strip().lower()
+if TEACHING_ENGINE not in ("v6", "v7"):
+    raise ValueError("TEACHING_ENGINE must be v6 or v7")
