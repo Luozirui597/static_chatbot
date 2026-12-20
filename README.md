@@ -5,6 +5,8 @@ in a conversation using one of three teaching strategies, or review what you
 previously taught it. The app uses FastAPI, SQLite, and a plain HTML, CSS, and
 JavaScript frontend.
 
+[通用教学理解基准 v1 · 材料、来源与评分](docs/benchmarks/teaching-v1/README.md)
+
 ## What changed in this branch
 
 `feature/agent-memory` extends V6 (`bb7ebe3`). Choose **Memory for new chats**
