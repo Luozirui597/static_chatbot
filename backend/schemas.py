@@ -70,6 +70,10 @@ class SessionResponse(BaseModel):
     interaction_mode: InteractionMode = RECEIVE_TEACHING_MODE
     teaching_strategy: TeachingStrategy = "baseline"
     teaching_strategy_switchable: bool = True
+    memory_mode: Literal["session", "agent", "disabled"] = "session"
+    agent_id: int | None = None
+    agent_name: str | None = None
+    legacy_memory: bool = False
     created_at: datetime
     updated_at: datetime
     llm_profile_id: str
@@ -90,6 +94,8 @@ class MessageResponse(BaseModel):
     created_at: datetime
     interaction_mode_snapshot: InteractionMode | None = None
     teaching_strategy_snapshot: TeachingStrategy | None = None
+    memory_mode_snapshot: Literal["session", "agent", "disabled"] | None = None
+    agent_id_snapshot: int | None = None
     prompt_version_snapshot: Annotated[
         str, Field(strict=True, min_length=1, max_length=50)
     ] | None = None
@@ -203,6 +209,8 @@ class CreateSessionRequest(BaseModel):
     """
 
     llm_profile_id: LLMProfileId = "default"
+    memory_mode: Literal["session", "agent", "disabled"] | None = None
+    agent_id: int | None = Field(default=None, strict=True, gt=0, le=2**53-1)
 
 
 class SwitchSessionProfileRequest(BaseModel):

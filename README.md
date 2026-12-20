@@ -7,8 +7,27 @@ JavaScript frontend.
 
 ## What changed in this branch
 
-`feature/verified-teaching-v6` builds on the selectable strategies in
-`0c47c94`. In ordinary **Receive teaching** with an API model, the model
+`feature/agent-memory` extends V6 (`bb7ebe3`). Choose **Memory for new chats**
+before clicking **+ New Chat**. The current chat retains its original assignment.
+
+| Memory scope | Earlier turns | Other chats |
+| --- | --- | --- |
+| `agent` (real API default) | Yes | Active teaching for the same learner |
+| `session` (legacy chats and local or fake default) | Yes | None |
+| `disabled` | None | None |
+
+Use **+ New Agent** for an empty learner. **View memory** shows sources,
+lets you forget or reset knowledge, and supports reviewed legacy imports.
+Deleting a chat preserves its agent knowledge. Forget and reset stop recall
+and clear recent teaching context across this learner's chats. They retain
+the stored data. All three scopes save transcripts.
+
+Set `MEMORY_MODE=agent`, `session` or `disabled` on the server to lock the
+scope. Management defaults off when locked. Use a separate database per
+participant and independent condition. This app has no user authentication.
+See the [experiment guide in Chinese](docs/updates/2026-12-20.md).
+
+In ordinary **Receive teaching** with an API model, the model
 proposes an action and cites what the teacher said. The backend checks the
 action against the selected strategy, the available sources and the rules
 below before saving the reply.
@@ -25,21 +44,20 @@ of relations or deterministic operation. The local model keeps its earlier
 prompt behavior. History Review and frozen experiments run separately.
 
 **Before using an API model**, allow for a larger context. The backend
-selects teacher messages from the last 200 stored messages in the chat
+can select teacher messages from the last 200 stored messages in the chat
 and may send up to six earlier teaching excerpts (4,000 characters total)
-to the provider. Use a separate database when comparing versions. Earlier
-branches may reject the new `teaching_memory_records` table at startup.
+to the provider, including other chats belonging to the same learner in
+Agent mode. Use a separate database when comparing versions. Earlier
+branches may reject the new tables at startup.
 
 See the [V6 update in Chinese](docs/updates/2026-12-19.md) for a worked
 example, supported rules, limitations and offline test results.
 
 ## Quick start
 
-Use Git and Python 3.13. From a terminal on macOS or Linux:
+Use Python 3.13. From the root of this checkout on macOS or Linux:
 
 ```bash
-git clone --branch feature/verified-teaching-v6 --single-branch https://github.com/Luozirui597/static_chatbot.git
-cd static_chatbot
 python3.13 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
 cp .env.example .env

@@ -195,9 +195,9 @@ describe("history review DOM contract", function () {
 
   it("bumps the style and app cache-busting query", function () {
     assert.equal(
-      indexHtml.includes('style.css?v=20261204-chat-settings'), true);
+      indexHtml.includes('style.css?v=20261220-agent-memory'), true);
     assert.equal(
-      indexHtml.includes('app.js?v=20261204-chat-settings'), true);
+      indexHtml.includes('app.js?v=20261220-agent-memory'), true);
     // app.js depends on the confirmer's setTitle support, so the module
     // that carries it must be cache-busted too.
     assert.equal(
@@ -732,6 +732,8 @@ function createAppHarness() {
     "  for (const s of __fixtures.sessions) { if (s.id === sessionId) return s; }",
     "  return null;",
     "}",
+    "function currentSession() { return findSessionInList(currentSessionId); }",
+    "const memoryUI = {incompatible: () => false};",
     "function currentSessionInteractionMode() { return currentInteractionMode; }",
     "function removeSessionLocally(sessionId) {",
     "  __fixtures.sessions = __fixtures.sessions.filter(function (s) {",

@@ -38,7 +38,8 @@ from backend.interaction_modes import (
     is_valid_interaction_mode,
     PROGRAMMATIC_HISTORY_PROMPT_VERSION,
 )
-from backend.models import ChatSession, Message, ModeSwitchEvent, utc_now
+from backend.models import ChatSession, Message, ModeSwitchEvent, SessionMemory, LearnerAgent, MessageMemory, utc_now
+from backend import agent_memory, config
 from backend.reply_language import (
     CLARIFY_PROMPT_VERSION,
     ReplyLanguageInputError,
@@ -366,6 +367,10 @@ class SessionLockRegistry:
 # ---------------------------------------------------------------------------
 
 
+class MemoryPolicyError(ValueError):
+    """The request is incompatible with the assigned experimental condition."""
+
+
 class SessionNotFoundError(Exception):
     """Raised when a session id does not exist in the database."""
 
@@ -490,6 +495,7 @@ class ChatService:
         self._frozen_receive_teaching_policy = frozen_receive_teaching_policy
         self._receive_teaching_strategies = receive_teaching_strategies
         self._follow_ups = FollowUps()
+        self.agent_locks = SessionLockRegistry()
 
     # -- helpers ------------------------------------------------------------
 
@@ -512,6 +518,11 @@ class ChatService:
         return {
             "id": session.id,
             "title": session.title,
+            "memory_mode": session.memory_setting.mode if session.memory_setting else "session",
+            "agent_id": session.memory_setting.agent_id if session.memory_setting else None,
+            "legacy_memory": session.memory_setting is None,
+            "agent_name": (session.memory_setting.agent.name
+                           if session.memory_setting and session.memory_setting.agent else None),
             "interaction_mode": session.interaction_mode,
             "teaching_strategy": self._effective_teaching_strategy(session),
             "teaching_strategy_switchable": (
@@ -572,7 +583,8 @@ class ChatService:
     # -- persistent --------------------------------------------------------
 
     def create_session(
-        self, profile_id: str, db: Session,
+        self, profile_id: str, db: Session, *,
+        memory_mode: str | None = None, agent_id: int | None = None,
     ) -> ChatSession:
         """Create a new chat session with a validated profile.
 
@@ -586,7 +598,25 @@ class ChatService:
         if profile is None:
             raise UnknownLLMProfileError(profile_id)
 
+        mode = memory_mode or config.MEMORY_MODE or "session"
+        if mode not in ("session", "agent", "disabled") or (
+                config.MEMORY_MODE and mode != config.MEMORY_MODE):
+            raise MemoryPolicyError("This memory mode is unavailable in the current experiment.")
+        if mode != "agent" and agent_id is not None:
+            raise MemoryPolicyError("Only shared memory accepts an agent ID.")
+        binding = SessionMemory(mode=mode)
+        if mode == "agent":
+            if config.locked_learner_id() and agent_id not in (None, config.locked_learner_id()):
+                raise MemoryPolicyError("The learner is fixed for this experiment.")
+            if profile.kind != "api" or self._frozen_receive_teaching_policy is not None:
+                raise MemoryPolicyError("Agent memory requires a V6 API model.")
+            agent = (agent_memory.default_agent(db) if agent_id in (None, 1)
+                     else db.get(LearnerAgent, agent_id))
+            if agent is None:
+                raise MemoryPolicyError("Unknown agent.")
+            binding.agent_id = agent.id
         session = ChatSession(
+            memory_setting=binding,
             llm_profile_id=profile.id,
             llm_model_snapshot=profile.model,
         )
@@ -646,6 +676,19 @@ class ChatService:
         assert resolution.profile is not None
         return resolution.profile
 
+    @asynccontextmanager
+    async def _turn_lock(self, session_id: int, db: Session):
+        # One order for all chat operations: session, then agent. Admin actions
+        # acquire only the agent lock. Refresh cutoff after any queued reset.
+        async with self._lock_registry.session_lock(session_id):
+            assignment = db.get(SessionMemory, session_id)
+            if assignment is None or assignment.agent_id is None:
+                yield assignment
+            else:
+                async with self.agent_locks.session_lock(assignment.agent_id):
+                    db.refresh(assignment)
+                    yield assignment
+
     async def handle_session_message(
         self,
         session_id: int,
@@ -693,11 +736,15 @@ class ChatService:
         LLMInvalidResponseError
             When the LLM replies with an empty or whitespace-only string.
         """
-        async with self._lock_registry.session_lock(session_id):
+        async with self._turn_lock(session_id, db) as assignment:
             chat_session = db.get(ChatSession, session_id)
             if chat_session is None:
                 raise SessionNotFoundError(session_id)
-
+            mode = assignment.mode if assignment else "session"
+            if (config.MEMORY_MODE and config.MEMORY_MODE != mode) or (
+                    config.locked_learner_id() and assignment.agent_id != config.locked_learner_id()):
+                raise MemoryPolicyError("Memory condition changed. Start a new chat for this experiment.")
+            disabled = mode == "disabled"
             # -- Resolve profile compatibility ---------------------------
             # Raises before any data is saved if not ready.  The frozen
             # profile is captured ONCE — both message snapshots below
@@ -728,6 +775,9 @@ class ChatService:
             api_actions = (
                 profile.kind == "api" and effective_teaching_strategy in PRODUCTION_TEACHING_STRATEGIES
             )
+            shared = mode == "agent" and interaction_mode == RECEIVE_TEACHING_MODE
+            if shared and not api_actions:
+                raise MemoryPolicyError("Agent memory requires an API profile and A, B or A+B.")
             if frozen_policy is not None:
                 system_prompt = frozen_policy.system_prompt
                 prompt_version = frozen_policy.prompt_version
@@ -765,9 +815,11 @@ class ChatService:
                         select(Message)
                         .where(Message.session_id == chat_session.id)
                         .order_by(Message.id.desc())
-                        .limit(history_limit)
+                        .limit(0 if disabled else history_limit)
                     ).scalars().all()
                 )
+                if shared:
+                    language_history_rows = agent_memory.visible_rows(db, assignment, language_history_rows)
                 teacher_history = tuple(
                     m.content for m in reversed(language_history_rows) if m.role == "user"
                 )
@@ -821,6 +873,9 @@ class ChatService:
                 teaching_strategy_snapshot=teaching_strategy_snapshot,
                 prompt_version_snapshot=prompt_version,
             )
+            actual_mode = mode if shared or disabled else "session"
+            agent_id = assignment.agent_id if shared else None
+            user_message.memory_snapshot = MessageMemory(mode=actual_mode, agent_id=agent_id)
             db.add(user_message)
             chat_session.updated_at = utc_now()
 
@@ -839,6 +894,8 @@ class ChatService:
             # never final answers that bypass the ordinary action validator.
             memory = MemoryTrace(session_id, saved_user_message_id, content) if api_actions else None
 
+            if memory is not None:
+                memory.lookup.update(memory_mode=mode, agent_id=assignment.agent_id if assignment else None)
             # -- Phase 2: optional programmatic history + generation -----
             programmatic_messages: list[LLMMessage] | None = None
             programmatic_retrieval_count = 0
@@ -848,14 +905,14 @@ class ChatService:
                 # must never claim that the user message was rolled back.
                 programmatic_result = None
                 applicability = None
-                if not api_actions and self._programmatic_history is not None:
+                if mode == "session" and not api_actions and self._programmatic_history is not None:
                     applicability = self._programmatic_history.applicability_reason(
                         db, profile=profile, interaction_mode=interaction_mode
                     )
                 fixed_plan = None
                 fixed_relation = False
                 general_applicability = None
-                if not api_actions and self._general_history is not None:
+                if mode == "session" and not api_actions and self._general_history is not None:
                     general_applicability = (
                         self._general_history.applicability_reason(
                             db,
@@ -1267,11 +1324,11 @@ class ChatService:
                                 Message.id < user_message.id,
                             )
                             .order_by(Message.id.desc())
-                            .limit(MAX_HISTORY_MESSAGES)
+                            .limit(0 if disabled else MAX_HISTORY_MESSAGES)
                         )
                         history_rows = list(db.execute(stmt).scalars().all())
                     history_rows.reverse()
-                    if api_actions and general_answer is None:
+                    if api_actions and not disabled and general_answer is None:
                         dialogue = self._follow_ups.read(
                             session_id, history_rows, effective_teaching_strategy, user_message.content
                         )
@@ -1279,11 +1336,16 @@ class ChatService:
                         history_rows,
                         interaction_mode=interaction_mode,
                     )
-                    if memory is not None:
+                    if memory is not None and disabled:
+                        memory.lookup.update(status="disabled", window=0, recent=0)
+                    elif memory is not None:
                         projected_history_rows, dialogue = await extend_history(
                             db, memory, history_rows, projected_history_rows, dialogue,
-                            window=API_TEACHING_HISTORY_MESSAGES,
+                            window=API_TEACHING_HISTORY_MESSAGES, recent_only=shared,
                         )
+                        if shared:
+                            projected_history_rows, dialogue = agent_memory.add_agent_context(
+                                db, assignment, memory, projected_history_rows, dialogue)
                         teacher_history = tuple(m.content for m in projected_history_rows)
                     llm_messages = [
                         {"role": "system", "content": system_prompt},
@@ -1439,15 +1501,22 @@ class ChatService:
                     teaching_strategy_snapshot=teaching_strategy_snapshot,
                     prompt_version_snapshot=prompt_version,
                 )
+                assistant_message.memory_snapshot = MessageMemory(mode=actual_mode, agent_id=agent_id)
                 db.add(assistant_message)
                 if memory is not None:
-                    db.add(memory.record(turn.intent if turn is not None else None))
+                    intent = turn.intent if turn is not None and not disabled else None
+                    if shared and intent and reply != turn.hold:
+                        entry = agent_memory.learn(db, assignment.agent_id, user_message, intent)
+                        if entry is not None:
+                            db.flush()
+                            memory.lookup.update(written_id=entry.id, written_status=entry.status)
+                    db.add(memory.record(intent))
                 chat_session.updated_at = utc_now()
                 db.commit()
                 db.refresh(assistant_message)
-                if turn is not None and turn.intent is not None:
+                if not disabled and turn is not None and turn.intent is not None:
                     self._follow_ups.record(session_id, saved_user_message_id, turn.intent)
-                if turn is not None and turn.question is not None:
+                if not disabled and turn is not None and turn.question is not None:
                     self._follow_ups.remember(session_id, assistant_message.id, turn.question)
 
                 return user_message, assistant_message
@@ -1744,6 +1813,10 @@ class ChatService:
             target_profile = self._profiles.get(profile_id)
             if target_profile is None:
                 raise UnknownLLMProfileError(profile_id)
+
+            if (chat_session.memory_setting and chat_session.memory_setting.mode == "agent"
+                    and target_profile.kind != "api"):
+                raise MemoryPolicyError("Create a session-only chat to use a non-API model.")
 
             if self._requires_remote_history_ack(
                 chat_session, target_profile, db,

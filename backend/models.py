@@ -107,6 +107,9 @@ class ChatSession(Base):
         cascade="all, delete-orphan",
         order_by="Message.id",
     )
+    memory_setting: Mapped["SessionMemory | None"] = relationship(
+        cascade="all, delete-orphan", passive_deletes=True, uselist=False, lazy="select",
+    )
     strategy_setting: Mapped["SessionTeachingStrategy | None"] = relationship(
         cascade="all, delete-orphan", uselist=False, lazy="select",
     )
@@ -211,6 +214,18 @@ class Message(Base):
     strategy_snapshot: Mapped["MessageTeachingStrategy | None"] = relationship(
         cascade="all, delete-orphan", uselist=False, lazy="select",
     )
+
+    memory_snapshot: Mapped["MessageMemory | None"] = relationship(
+        cascade="all, delete-orphan", passive_deletes=True, uselist=False, lazy="select",
+    )
+
+    @property
+    def memory_mode_snapshot(self) -> str | None:
+        return self.memory_snapshot.mode if self.memory_snapshot else None
+
+    @property
+    def agent_id_snapshot(self) -> int | None:
+        return self.memory_snapshot.agent_id if self.memory_snapshot else None
 
     @property
     def teaching_strategy_snapshot(self) -> str | None:
@@ -643,3 +658,53 @@ class HistoryReviewFinding(Base):
             "<HistoryReviewFinding review_id=" + str(self.review_id)
             + " seq=" + str(self.seq) + ">"
         )
+
+
+class LearnerAgent(Base):
+    __tablename__ = "learner_agents"
+    __table_args__ = {"sqlite_autoincrement": True}
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(String(60), unique=True)
+
+
+class SessionMemory(Base):
+    """Immutable experiment assignment. Pre-upgrade sessions have no row."""
+    __tablename__ = "session_memory"
+    __table_args__ = (
+        CheckConstraint("(mode = 'agent' AND agent_id IS NOT NULL) OR "
+                        "(mode IN ('session','disabled') AND agent_id IS NULL)"),
+    )
+    session_id: Mapped[int] = mapped_column(
+        ForeignKey("chat_sessions.id", ondelete="CASCADE"), primary_key=True)
+    mode: Mapped[str] = mapped_column(String(12))
+    agent_id: Mapped[int | None] = mapped_column(ForeignKey("learner_agents.id"))
+    agent: Mapped[LearnerAgent | None] = relationship(lazy="joined")
+    # Forget/reset also invalidate short-term context without erasing chat UI.
+    cutoff: Mapped[int] = mapped_column(Integer, default=0)
+
+
+class AgentKnowledge(Base):
+    """A verbatim teaching span, independent of chat deletion."""
+    __tablename__ = "agent_knowledge"
+    __table_args__ = (
+        UniqueConstraint("agent_id", "source_session_id", "source_message_id"),
+        {"sqlite_autoincrement": True},
+    )
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    agent_id: Mapped[int] = mapped_column(ForeignKey("learner_agents.id"), index=True)
+    source_session_id: Mapped[int] = mapped_column(Integer)
+    source_message_id: Mapped[int] = mapped_column(Integer)
+    learned_at: Mapped[datetime] = mapped_column(DateTime)
+    content: Mapped[str] = mapped_column(Text)
+    kind: Mapped[str] = mapped_column(String(20))
+    status: Mapped[str] = mapped_column(String(20), default="active")
+    annotation: Mapped[str] = mapped_column(Text)
+    origin: Mapped[str] = mapped_column(String(12))
+
+
+class MessageMemory(Base):
+    __tablename__ = "message_memory"
+    message_id: Mapped[int] = mapped_column(
+        ForeignKey("messages.id", ondelete="CASCADE"), primary_key=True)
+    mode: Mapped[str] = mapped_column(String(12))
+    agent_id: Mapped[int | None] = mapped_column(Integer)

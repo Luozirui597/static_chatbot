@@ -6,15 +6,18 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, HTTPException, Response
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, selectinload
 
 from backend import config
+from backend.memory_routes import memory_routes
+from backend.models import SessionMemory
 from backend.chat_service import (
     ChatService,
+    MemoryPolicyError,
     SessionLockRegistry,
     SessionNotFoundError,
 )
@@ -271,6 +274,14 @@ chat_service = ChatService(
     general_history=general_history_service,
     receive_teaching_strategies=PRODUCTION_TEACHING_STRATEGIES,
 )
+app.include_router(memory_routes(chat_service))
+
+
+@app.exception_handler(MemoryPolicyError)
+async def memory_error(_request, exc):
+    return JSONResponse(status_code=409, content={"detail": str(exc)})
+
+
 history_review_service = HistoryReviewService(
     profiles=_profiles,
     lock_registry=_session_locks,
@@ -335,7 +346,12 @@ def create_session(
     profile_id = request.llm_profile_id if request is not None else "default"
 
     try:
-        session = chat_service.create_session(profile_id, db)
+        mode = request.memory_mode if request else None
+        agent_id = request.agent_id if request else None
+        if not mode and not config.MEMORY_MODE and (
+                agent_id is not None or (config.LLM_MODE.strip().lower() == "real" and profile_id == "default")):
+            mode = "agent"
+        session = chat_service.create_session(profile_id, db, memory_mode=mode, agent_id=agent_id)
     except UnknownLLMProfileError as exc:
         raise HTTPException(
             status_code=422,
@@ -355,7 +371,7 @@ def list_sessions(db: Session = Depends(get_db)):
     Orders by ``updated_at DESC, id DESC`` so the result is stable even
     when multiple sessions share the same ``updated_at``.
     """
-    stmt = select(ChatSession).options(selectinload(ChatSession.strategy_setting)).order_by(
+    stmt = select(ChatSession).options(selectinload(ChatSession.strategy_setting), selectinload(ChatSession.memory_setting)).order_by(
         ChatSession.updated_at.desc(),
         ChatSession.id.desc(),
     )
@@ -387,7 +403,7 @@ def get_messages(session_id: int, db: Session = Depends(get_db)):
 
     stmt = (
         select(Message)
-        .options(selectinload(Message.strategy_snapshot))
+        .options(selectinload(Message.strategy_snapshot), selectinload(Message.memory_snapshot))
         .where(Message.session_id == session_id)
         .order_by(Message.id.asc())
     )
@@ -854,6 +870,9 @@ async def create_history_review(
     db: Session = Depends(get_db),
 ):
     """Create or reuse a review and execute it synchronously."""
+    binding = db.get(SessionMemory, session_id)
+    if config.MEMORY_MODE == "disabled" or (binding and binding.mode == "disabled"):
+        raise MemoryPolicyError("History Review is unavailable with memory disabled.")
     try:
         preparation = await history_review_service.prepare_history_review(
             session_id=session_id,

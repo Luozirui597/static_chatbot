@@ -1,7 +1,7 @@
 # Development guide
 
 Start with the [Quick start](../README.md#quick-start) to set up a checkout.
-`feature/verified-teaching-v6` extends `feature/selectable-teaching-strategies`.
+`feature/agent-memory` extends `feature/verified-teaching-v6`.
 See the [V6 update](updates/2026-12-19.md) for examples and test results.
 
 ## Code layout
@@ -24,7 +24,7 @@ See the [V6 update](updates/2026-12-19.md) for examples and test results.
    model profile, interaction mode, teaching strategy, and prompt version.
    New sessions default to Receive teaching. A mode change applies to
    future turns and leaves the model binding intact.
-2. Ordinary Receive teaching selects the last 200 stored rows for V6 API
+2. With memory enabled, ordinary Receive teaching selects the last 200 stored rows for V6 API
    actions and 20 for the other paths. Both counts include assistant rows.
    The backend filters for user messages before building the teaching context
    and choosing the reply language. It then appends the current request.
@@ -128,7 +128,25 @@ backend after changing configuration.
 
 ### Teaching-history retrieval
 
-For ordinary API teaching with A, B or A+B,
+`POST /api/sessions` accepts `memory_mode` and optional `agent_id` (Agent only).
+The real default API profile starts in Agent mode unless explicitly overridden.
+The server checks the assigned scope at creation and each send. For fixed
+Agent experiments with management off it also requires learner 1.
+Use one worker because the per-session and per-agent locks are in process.
+`GET /api/agents` returns the learners, lock and management settings.
+Researcher endpoints under `/api/agents` create learners (POST) and provide
+`/{id}/memory` (GET), `/{id}/memory/{entry_id}` (DELETE, soft forget),
+`/{id}/reset` and `/{id}/import` (POST). Import requires a legacy teacher's
+`session_id`, `message_id` and verbatim `excerpt`.
+
+The tables are `learner_agents`, `session_memory`, `agent_knowledge` and
+`message_memory`. [Agent retrieval](../backend/agent_memory.py) prepends
+up to six active teaching spans (4,000 characters total) to recent chat
+context, with source ids in the V6 trace. There is no age cutoff. Disabled
+mode skips history, follow-ups, reviews and knowledge writes. See the
+[experiment guide](updates/2026-12-20.md) for storage and privacy limits.
+
+For session-only API teaching with A, B or A+B,
 [`teaching_memory.py`](../backend/teaching_memory.py) can retrieve earlier
 teacher excerpts automatically once the recent window fills. It searches
 the same chat using anchors in the request, checks source annotations and

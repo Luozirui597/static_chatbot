@@ -511,7 +511,11 @@
   }
 
   function renderHistoryReviewPanel() {
-    if (currentSessionId === null) { historyReviewPanelEl.hidden = true; return; }
+    if (currentSessionId === null || currentSession()?.memory_mode === "disabled" ||
+        memoryUI.incompatible(currentSession())) {
+      historyReviewPanelEl.hidden = true;
+      return;
+    }
     const state = getReviewStateIfExists(currentSessionId);
     if (state === null) { historyReviewPanelEl.hidden = true; return; }
     const model = buildHistoryReviewPanelModel({
@@ -986,6 +990,7 @@
   function currentSessionWritable() {
     if (teachingStrategyUncertainBySession[currentSessionId]) return false;
     const teachingSession = currentSession();
+    if (memoryUI.incompatible(teachingSession)) return false;
     if (teachingSession && teachingSession.teaching_strategy !== undefined &&
         !isValidTeachingStrategy(teachingSession.teaching_strategy)) return false;
     if (hasInteractionModeUncertain(
@@ -1212,11 +1217,16 @@
     return resp.json();
   }
 
+  const memoryUI = createAgentMemoryControls({
+    request: apiRequest, getSessions: () => sessions, fetchMessages,
+    isAPI: () => lookupProfileKind(selectedProfileId) === "api",
+  });
+
   async function createSessionRequest(profileId) {
     const resp = await apiRequest("/api/sessions", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(buildCreateSessionPayload(profileId)),
+      body: JSON.stringify({...buildCreateSessionPayload(profileId), ...memoryUI.assignment()}),
     });
     return resp.json();
   }
@@ -1537,6 +1547,7 @@
    */
   function renderCurrentSessionMeta() {
     const session = currentSession();
+    memoryUI.showCurrent(session);
 
     if (session === null) {
       sessionTitleEl.textContent = "";
@@ -1660,6 +1671,7 @@
     sendBtn.disabled = blockSend;
     inputEl.disabled = blockSend;
     newChatBtn.disabled = blockCreate;
+    memoryUI.setBusy(blockSessionActions);
     profileSelectEl.disabled = blockProfileSelect;
     currentProfileSelectEl.disabled = blockCurrentProfile;
     applyProfileBtn.disabled = blockCurrentProfile || !applyEnabled();
@@ -2110,7 +2122,8 @@
 
         const time = document.createElement("span");
         time.className = "session-time";
-        time.textContent = formatSessionTime(session.updated_at);
+        time.textContent = (session.agent_name ? session.agent_name + " · " : "") +
+          formatSessionTime(session.updated_at);
 
         selectBtn.appendChild(label);
         selectBtn.appendChild(time);
@@ -2767,7 +2780,10 @@
     if (isSending || isProfileSwitching || isDeletingSession ||
         isCreatingSession || (isInteractionModeSwitching || isTeachingStrategySwitching)) return;
 
-    if (!confirm("Delete this conversation?")) return;
+    const deleting = findSessionInList(sessionId);
+    if (!confirm(deleting && deleting.agent_id
+        ? "Delete this chat? The learner will retain its teaching. Use View memory to forget it."
+        : "Delete this conversation?")) return;
 
     // Enter the delete busy state after confirmation and BEFORE the
     // first await — double clicks can only produce one DELETE.
@@ -4137,6 +4153,7 @@
   // No option rebuild, no focus move, no current-session change.
   profileSelectEl.addEventListener("change", function () {
     selectedProfileId = profileSelectEl.value;
+    memoryUI.updateModel();
   });
 
   // Current-session selector: records the draft only — Apply is the
@@ -4320,6 +4337,8 @@
           ? sessionsResult.reason.message
           : "Failed to load conversations.";
     }
+
+    await memoryUI.load();
 
     // Decide the initial selection BEFORE rendering the list so the
     // first highlight, title, badge and message area are consistent.

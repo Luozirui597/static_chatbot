@@ -59,7 +59,10 @@ _VERIFIED_TEACHING_VERSION = "verified_teaching_v1"
 # This completed experiment is recognised only during read-only schema
 # classification. It is deliberately absent from Base.metadata and from
 # OPTIONAL_TABLES, whose maintenance path creates missing tables.
-_STARTUP_COMPAT_TABLES = (_VERIFIED_TEACHING_TABLE, "teaching_memory_records")
+_STARTUP_COMPAT_TABLES = (
+    _VERIFIED_TEACHING_TABLE, "teaching_memory_records",
+    "learner_agents", "session_memory", "agent_knowledge", "message_memory",
+)
 _VERIFIED_TEACHING_DDL = """
 CREATE TABLE verified_teaching_events (
     message_id INTEGER NOT NULL,

@@ -156,7 +156,7 @@ class _Excerpt:
 
 async def extend_history(db: Session, trace: MemoryTrace, rows: list[Message],
                          recent: list[Message], dialogue: Dialogue, *,
-                         window: int) -> tuple[list, Dialogue]:
+                         window: int, recent_only: bool = False) -> tuple[list, Dialogue]:
     """Prepend verified teaching spans to the model and renderer in the same order."""
     audit = trace.lookup
     audit.update(window=window, recent=len(recent))
@@ -174,7 +174,7 @@ async def extend_history(db: Session, trace: MemoryTrace, rows: list[Message],
             if event is not None:
                 indexed[i] = event
         dialogue = replace(dialogue, intents=tuple(sorted(indexed.items())))
-    if len(rows) < window:
+    if recent_only or len(rows) < window:
         return recent, dialogue
     start = rows[0].id
     path = ProgrammaticHistoryService.database_path(db)

@@ -90,3 +90,20 @@ GENERAL_HISTORY_DECISION_TIMEOUT_SECONDS = _positive_float_env(
 GENERAL_HISTORY_OVERALL_TIMEOUT_SECONDS = _positive_float_env(
     "GENERAL_HISTORY_OVERALL_TIMEOUT_SECONDS", 12.0
 )
+
+# Unset: the researcher chooses per new chat. An explicit setting locks the
+# experiment on the server, including API calls made outside the browser.
+MEMORY_MODE = os.getenv("MEMORY_MODE", "").strip().lower() or None
+if MEMORY_MODE not in (None, "agent", "session", "disabled"):
+    raise ValueError("MEMORY_MODE must be agent, session or disabled")
+_admin_setting = os.getenv(
+    "MEMORY_ADMIN_ENABLED", "false" if MEMORY_MODE else "true"
+).strip().lower()
+if _admin_setting not in ("true", "false"):
+    raise ValueError("MEMORY_ADMIN_ENABLED must be true or false")
+MEMORY_ADMIN_ENABLED = _admin_setting == "true"
+
+
+def locked_learner_id() -> int | None:
+    """One participant per experiment database, using the default learner."""
+    return 1 if MEMORY_MODE == "agent" and not MEMORY_ADMIN_ENABLED else None

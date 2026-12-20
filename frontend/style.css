@@ -1519,3 +1519,35 @@ body {
   word-break: break-word;
   white-space: pre-wrap;
 }
+
+/* New-chat memory assignment and the researcher's source ledger. */
+.sidebar-header { overflow-y: auto; flex: 0 1 auto; max-height: 72vh; }
+#memoryControls { margin: 0 0 12px; }
+#agentControls { margin-top: 9px; }
+#memoryHint, #agentDialog small { color: var(--muted); font-size: .76rem; line-height: 1.45; }
+#memoryHint { margin-top: 7px; }
+#agentActions:not([hidden]), .agent-dialog-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+}
+#agentActions button, #agentDialog button {
+  font: inherit; font-size: .8rem; color: var(--accent);
+  background: var(--surface); border: 1px solid var(--line);
+  border-radius: 6px; cursor: pointer; padding: 6px 9px;
+}
+#agentActions button { flex: 1; margin-top: 7px; }
+#agentActions button:hover, #agentDialog button:hover { background: #eef0ff; }
+#agentDialog { width: min(560px, 94vw); max-width: 94vw; overflow-wrap: anywhere; }
+#agentDialog h2 { font-size: 1.2rem; }
+#agentDialog p, #agentDialog label, #agentDialog summary {
+  font-size: .88rem; line-height: 1.5; margin: .6rem 0;
+}
+#agentDialog summary { color: var(--accent); cursor: pointer; }
+#agentDialog input, #agentDialog select {
+  display: block; padding: 9px; margin: 8px 0; width: 100%; font: inherit;
+  border: 1px solid var(--line); border-radius: 6px;
+}
+#agentDialog article { border-top: 1px solid var(--line); padding: 12px 0; }
+#agentDialog article p { white-space: pre-wrap; }
+#agentDialog #resetAgent { color: #a63438; margin-top: 14px; }
+#memoryBadge { overflow-wrap: anywhere; }
+.session-time { overflow: hidden; text-overflow: ellipsis; }

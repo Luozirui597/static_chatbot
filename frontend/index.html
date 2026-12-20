@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Static Chatbot</title>
-  <link rel="stylesheet" href="/static/style.css?v=20261204-chat-settings">
+  <link rel="stylesheet" href="/static/style.css?v=20261220-agent-memory">
 </head>
 <body>
   <div class="app-layout">
@@ -22,6 +22,23 @@
     <aside class="sidebar" id="sidebar">
       <div class="sidebar-header">
         <h2 class="sidebar-title">Static Chatbot</h2>
+        <div id="memoryControls" class="profile-selector" hidden>
+          <label for="memoryMode">Memory for new chats</label>
+          <select id="memoryMode">
+            <option value="agent">Agent · shared across chats</option>
+            <option value="session">Session · this chat only</option>
+            <option value="disabled">Disabled · current turn only</option>
+          </select>
+          <div id="agentControls" hidden>
+            <label for="agentSelect">Learner for new chats</label>
+            <select id="agentSelect"></select>
+            <div id="agentActions">
+              <button type="button" id="newAgent">+ New Agent</button>
+              <button type="button" id="manageAgent">View memory</button>
+            </div>
+          </div>
+          <p id="memoryHint" aria-live="polite"></p>
+        </div>
         <button
           class="new-chat-button"
           id="newChatButton"
@@ -56,6 +73,7 @@
       <div class="chat-session-header" id="sessionHeader">
         <span class="session-title" id="sessionTitle"></span>
         <div class="session-badges">
+          <span class="interaction-mode-badge" id="memoryBadge" hidden></span>
           <span class="session-model-badge" id="sessionModelBadge" hidden></span>
           <span class="interaction-mode-badge" id="interactionModeBadge" hidden></span>
           <span id="teachingStrategyBadge" class="interaction-mode-badge" hidden></span>
@@ -226,6 +244,30 @@
 
   </div>
 
+  <dialog id="agentDialog" aria-labelledby="agentDialogTitle">
+    <div class="agent-dialog-head">
+      <h2 id="agentDialogTitle">Learner memory</h2>
+      <button id="closeAgent" type="button">Close</button>
+    </div>
+    <p id="agentNotice" role="status"></p>
+    <form id="newAgentForm" hidden>
+      <label for="agentName">Learner name</label>
+      <input id="agentName" required maxlength="60" placeholder="e.g. Learner 2">
+      <button type="submit">Create learner</button>
+    </form>
+    <section id="agentDetails" hidden>
+      <p>Only active teaching can be recalled. Forgetting a memory keeps the transcript. Deleting its chat keeps the memory.</p>
+      <div id="memoryItems"></div>
+      <details id="memoryImport" hidden>
+        <summary>Import teaching from a legacy chat</summary>
+        <label for="importSession">Source chat</label>
+        <select id="importSession"></select>
+        <div id="importItems"></div>
+      </details>
+      <button id="resetAgent" type="button">Reset learner memory</button>
+    </section>
+  </dialog>
+
   <dialog
     id="profileSwitchDialog"
     aria-labelledby="psd-title"
@@ -277,6 +319,7 @@
   <script src="/static/vendor/purify.min.js?v=20261001-markdown1" defer></script>
   <script src="/static/vendor/katex.min.js?v=20261031-math1" defer></script>
   <script src="/static/markdown-renderer.js?v=20261105-math2" defer></script>
-  <script src="/static/app.js?v=20261204-chat-settings" defer></script>
+  <script src="/static/agent-memory.js?v=20261220-agent-memory" defer></script>
+  <script src="/static/app.js?v=20261220-agent-memory" defer></script>
 </body>
 </html>
