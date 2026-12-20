@@ -7,7 +7,7 @@ JavaScript frontend.
 
 [通用教学理解基准 v1 · 材料、来源与评分](docs/benchmarks/teaching-v1/README.md)
 
-[正式网页测试操作单](docs/benchmarks/WEB.md) · [V7 实现和限制](docs/updates/2026-12-21.md)
+[正式网页测试操作单](docs/benchmarks/WEB.md) · [V7 实现和限制](docs/updates/2026-12-21.md) · [首轮网页观察](docs/benchmarks/web-v7-01.md)
 
 ## What changed in this branch
 
