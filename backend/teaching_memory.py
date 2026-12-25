@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 from backend.general_history.anchors import anchor_matches, anchor_weight, extract_anchors
 from backend.general_history.search import AnchorSearch, SearchError, SearchLimits, SearchTimeout
 from backend.general_history.types import Anchor
+from backend.knowledge.units import mask_values
 from backend.models import Message, TeachingMemoryRecord
 from backend.programmatic_history.service import ProgrammaticHistoryService
 from backend.review_diagnostics import LLMCallDiagnostics
@@ -49,14 +50,29 @@ class MemoryTrace:
             status=diagnostics.http_status, elapsed_ms=diagnostics.call_elapsed_ms,
             usage=asdict(usage) if usage is not None else None,
         ))
+        if self.lookup.get("adaptive_revision") == 5:
+            category = diagnostics.error_category
+            self.attempts[-1].update(
+                error_category=getattr(category, "value", None),
+                finish_reason=diagnostics.finish_reason,
+                content_chars=diagnostics.response_content_chars)
 
     def record(self, intent: Intent | None) -> TeachingMemoryRecord:
         annotation = None
         if intent is not None:
             # Only offsets into the original user row can furnish evidence.
-            start = self.text.index(intent.teaching)
+            masks = self.lookup.get("revision", {}).get("source_masks")
+            if masks is not None:
+                start = self.lookup["revision"]["statement_start"]
+                original = self.text[start:start + len(intent.teaching)]
+                if (intent.update != "teach" or not intent.teaching or start < 0
+                        or _masked_excerpt(original, masks) != intent.teaching):
+                    raise ValueError("Invalid masked teaching offsets")
+            else:
+                start = self.text.index(intent.teaching)
             annotation = json.dumps(dict(
                 start=start, length=len(intent.teaching), update=intent.update,
+                **({"masks": masks} if masks is not None else {}),
                 retired=intent.retired, replacement=intent.replacement, scope=intent.scope,
             ), ensure_ascii=False)
         return TeachingMemoryRecord(
@@ -79,6 +95,19 @@ class MemoryTrace:
             _LOG.warning("teaching_memory_audit_failed message_id=%s", self.message)
 
 
+def _masked_excerpt(text, masks):
+    # Masks are relative to the original excerpt. Never join across a gap.
+    if not isinstance(masks, list) or not 1 <= len(masks) <= 64:
+        return ""
+    previous = 0
+    for pair in masks:
+        if (not isinstance(pair, list) or len(pair) != 2 or any(type(n) is not int for n in pair)
+                or not previous <= pair[0] < pair[1] <= len(text)):
+            return ""
+        previous = pair[1]
+    return mask_values(text, masks)
+
+
 def _annotation(row: Message, record: TeachingMemoryRecord | None) -> Intent | None:
     if (not record or not record.annotation or row.role != "user"
             or row.interaction_mode_snapshot != "receive_teaching"
@@ -90,6 +119,10 @@ def _annotation(row: Message, record: TeachingMemoryRecord | None) -> Intent | N
         if not (0 <= start <= start + length <= len(row.content)):
             return None
         teaching = row.content[start:start + length]
+        if "masks" in meta:
+            teaching = _masked_excerpt(teaching, meta["masks"])
+            if not teaching or meta["update"] != "teach":
+                return None
         if any(meta[k] not in teaching for k in ("scope", "replacement")):
             return None
         # No historical request or permission can authorize an action now.

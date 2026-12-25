@@ -100,6 +100,37 @@ async def test_normal_response():
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(
+    "error,override,expected",
+    [
+        (httpx.ReadTimeout, None, 600.0),
+        (httpx.ConnectTimeout, None, 30.0),
+        (httpx.WriteTimeout, None, 30.0),
+        (httpx.PoolTimeout, None, 30.0),
+        (httpx.ReadTimeout, 2.5, 2.5),
+    ],
+)
+async def test_timeout_by_phase(monkeypatch, error, override, expected):
+    monkeypatch.setattr("backend.config.LLM_READ_TIMEOUT_SECONDS", 600.0)
+
+    async def handler(request):
+        assert request.extensions["timeout"] == {
+            "read": override or 600.0,
+            "connect": override or 30.0,
+            "write": override or 30.0,
+            "pool": override or 30.0,
+        }
+        raise error("timeout", request=request)
+
+    client = _make_client(timeout=override, transport=httpx.MockTransport(handler))
+    diag = LLMCallDiagnostics()
+    with pytest.raises(LLMError) as caught:
+        await client.generate([_user_msg("hi")], diagnostics=diag)
+    assert caught.value.status_code == 504
+    assert diag.timeout_configured_seconds == expected
+
+
+@pytest.mark.anyio
 async def test_timeout():
     """A timeout raises LLMError with status_code 504."""
 

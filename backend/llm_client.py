@@ -358,7 +358,8 @@ class OpenAICompatibleLLMClient:
     model:
         Model name sent in the request body.
     timeout:
-        Per-request timeout in seconds (default 30).
+        Explicit override for all HTTP phases, in seconds. By default reads
+        use LLM_READ_TIMEOUT_SECONDS and the other phases use 30 seconds.
     transport:
         Optional custom ``httpx`` transport.  In production this is
         ``None`` (the default transport is used).  In tests an
@@ -377,7 +378,7 @@ class OpenAICompatibleLLMClient:
         api_key: str,
         base_url: str,
         model: str,
-        timeout: float = 30.0,
+        timeout: float | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
         reasoning_effort: str = "",
         trust_env: bool = True,
@@ -385,7 +386,10 @@ class OpenAICompatibleLLMClient:
         self._api_key = api_key.strip()
         self._base_url = base_url.strip().rstrip("/")
         self._model = model.strip()
-        self._timeout = timeout
+        self._timeout = (
+            httpx.Timeout(30.0, read=config.LLM_READ_TIMEOUT_SECONDS)
+            if timeout is None else httpx.Timeout(timeout)
+        )
         self._transport = transport
         self._trust_env = trust_env
 
@@ -422,7 +426,7 @@ class OpenAICompatibleLLMClient:
         # None for clients that do not provide this observation.
         diag.transport_started = False
         diag.timeout_configured_seconds = clean_optional_float(
-            self._timeout,
+            self._timeout.read,
             minimum=0.0,
         )
         start = time.perf_counter()
@@ -453,6 +457,12 @@ class OpenAICompatibleLLMClient:
                 _observe_async_transports(client, diag)
                 response = await client.post(url, headers=headers, json=payload)
         except httpx.TimeoutException as exc:
+            if isinstance(exc, httpx.ConnectTimeout):
+                diag.timeout_configured_seconds = self._timeout.connect
+            elif isinstance(exc, httpx.WriteTimeout):
+                diag.timeout_configured_seconds = self._timeout.write
+            elif isinstance(exc, httpx.PoolTimeout):
+                diag.timeout_configured_seconds = self._timeout.pool
             _set_transport_error(
                 diag,
                 _timeout_category(exc),

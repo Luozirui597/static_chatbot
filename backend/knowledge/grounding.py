@@ -7,6 +7,7 @@ from typing import Awaitable, Callable
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from backend import validation_trace
 from backend.exceptions import LLMError
 from backend.teaching_actions import TeachingTurn, _proposal, _unique_fields, _compact
 from backend.teaching_intent import Intent, ListFormat
@@ -66,11 +67,19 @@ class Reading(Strict):
 
 def parse(raw, schema):
     if not isinstance(raw, str) or len(raw) > 64000:
+        validation_trace.parsed(raw, schema, "oversize" if isinstance(raw, str) else "non_text")
         return None
     try:
-        return schema.model_validate(json.loads(raw, object_pairs_hook=_unique_fields))
-    except (ValueError, ValidationError, RecursionError):
+        result = schema.model_validate(json.loads(raw, object_pairs_hook=_unique_fields))
+    except ValidationError as exc:
+        validation_trace.parsed(raw, schema, exc)
         return None
+    except (ValueError, RecursionError) as exc:
+        validation_trace.parsed(raw, schema, "duplicate_key" if str(exc) == "Duplicate action field"
+                                else "invalid_json")
+        return None
+    validation_trace.parsed(raw, schema, result=result)
+    return result
 
 
 def unique(text: str, quote: str) -> bool:
@@ -83,8 +92,12 @@ def align(lesson: str, raw: str) -> list[dict] | None:
     result = parse(raw, Extraction)
     if result is None:
         return None
+    return align_units(lesson, result.units)
+
+
+def align_units(lesson: str, units: list[Unit]) -> list[dict]:
     items = []
-    for u in result.units:
+    for u in units:
         terms = (u.subject, u.relation, u.value)
         if not unique(lesson, u.quote) or not all(t.strip() and t in u.quote for t in terms):
             continue

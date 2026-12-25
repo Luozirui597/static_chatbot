@@ -54,6 +54,56 @@ _INVALID = re.compile(
     r"revok\w*|invalid\w*|no longer|correction|replace)\b", re.I)
 
 
+@dataclass(frozen=True)
+class ApplicationLimit:
+    reason: str
+    spans: tuple[tuple[int, int], ...]
+
+    @property
+    def allowed(self):
+        return self.reason in ("unspecified", "once")
+
+
+# Scan complete expressions, never a suffix of a number. Do not rewrite sources.
+_COUNT = re.compile(
+    r"(?P<number>[零〇一两二三四五六七八九十百千万\d]+(?:[.．点][\d零一二三四五六七八九]+)?)"
+    r"\s*(?:次|下|遍|回|步)|\b(?P<english>once|twice|thrice|"
+    r"(?:one|two|three|four|five|six|seven|eight|nine|ten|\d+(?:\.\d+)?)\s+"
+    r"(?:times?|steps?|applications?))\b", re.I)
+_CHAIN = re.compile(r"连续|反复|多次|先.+再|然后|[+*/=^]|计算|代入|求解|"
+                    r"\b(?:repeatedly|again and again|then (?:do|apply|run|execute)|"
+                    r"calculate|evaluate|substitute)\b", re.I)
+
+
+def application_limit(current: str, verified_lesson: str = "") -> ApplicationLimit:
+    """Negative guard only. Permission still needs complete intent and strategy checks."""
+    text = current
+    if verified_lesson and current.count(verified_lesson) == 1:
+        text = current.replace(verified_lesson, " " * len(verified_lesson), 1)
+    match = _CHAIN.search(text)
+    if match:
+        return ApplicationLimit("chain_or_calculation", (match.span(),))
+    spans = []
+    for m in _COUNT.finditer(text):
+        n = m["number"]
+        if n:
+            # Exclude a labelled ordinal and avoid treating the tail of a
+            # decimal, negative or range as the count one.
+            prefix = text[:m.start()].rstrip()
+            if prefix.endswith("第") or (m[0] == "一下" and prefix.endswith(
+                    ("问", "解释", "看", "确认", "说明", "判断", "检查"))):
+                continue
+            once = n in ("一", "1", "１") and not prefix.endswith(("-", "−", "~", "至", "到"))
+        else:
+            once = m["english"].lower().split()[0] in ("once", "one", "1", "１")
+        spans.append(m.span())
+        if not once:
+            return ApplicationLimit("invalid_count", tuple(spans))
+    if len(spans) > 1:
+        return ApplicationLimit("multiple_counts", tuple(spans))
+    return ApplicationLimit("once" if spans else "unspecified", tuple(spans))
+
+
 def _about(query: str, predicate: str) -> bool:
     """Require an outcome anchor, not just an input noun in the request."""
     words = re.findall(r"[a-z][a-z0-9_-]*|[一-鿿]+", predicate.casefold())
@@ -269,13 +319,14 @@ def _parts(sent: str, *, join: bool = False) -> list[str]:
     return [*parts, *(_SCOPE.sub("", s) for s in parts)]
 
 
-def prove(data: dict, request: str, statements: list[str]) -> Proof | None:
+def prove(data: dict, request: str, statements: list[str], *,
+          limit: ApplicationLimit | None = None) -> Proof | None:
     family = data.get("family")
     rule, facts = data.get("rule"), data.get("facts")
     if (not isinstance(rule, str) or not clean(rule) or len(rule) > 400
             or not isinstance(facts, list) or len(facts) > 2
             or any(not isinstance(v, str) or not clean(v) or len(v) > 300 for v in facts)
-            or _MULTI.search(request)):
+            or (not limit.allowed if limit is not None else _MULTI.search(request))):
         return None
     rule = clean(rule)
     if family == "R4":

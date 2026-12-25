@@ -6,8 +6,21 @@ from backend.knowledge.grounding import unique
 from backend.teaching_intent import Intent
 
 
+MASK = "▧"
+
+
+def mask_values(text, ranges):
+    for start, end in ranges:
+        if not 0 <= start < end <= len(text):
+            return ""
+        text = text[:start] + MASK * (end - start) + text[end:]
+    return text
+
+
 def visible_text(fact) -> str:
     meta = json.loads(fact.annotation)
+    if "masks" in meta:
+        return mask_values(fact.content, meta["masks"])
     if not meta.get("partial"):
         return fact.content
     return "\n".join(dict.fromkeys(

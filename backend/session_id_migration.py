@@ -61,8 +61,17 @@ _VERIFIED_TEACHING_VERSION = "verified_teaching_v1"
 # OPTIONAL_TABLES, whose maintenance path creates missing tables.
 _STARTUP_COMPAT_TABLES = (
     _VERIFIED_TEACHING_TABLE, "teaching_memory_records",
-    "learner_agents", "session_memory", "agent_knowledge", "message_memory",
+    "learner_agents", "session_memory", "agent_knowledge", "message_memory", "session_reply_policy",
 )
+# V9.0–9.2 stored reply preferences. Recognise their schema without
+# loading old preferences or creating this table in new application databases.
+_LEGACY_REPLY_DDL = """
+CREATE TABLE session_reply_policy (
+    session_id INTEGER NOT NULL PRIMARY KEY REFERENCES chat_sessions(id) ON DELETE CASCADE,
+    policy VARCHAR(16) NOT NULL,
+    pinned VARCHAR(2)
+)
+"""
 _VERIFIED_TEACHING_DDL = """
 CREATE TABLE verified_teaching_events (
     message_id INTEGER NOT NULL,
@@ -395,6 +404,7 @@ def _expected_shapes() -> dict[str, _TableShape]:
         # Build the retired experiment's expected shape only in memory. This
         # does not make it part of the application's metadata or migrations.
         conn.execute(_VERIFIED_TEACHING_DDL)
+        conn.execute(_LEGACY_REPLY_DDL)
         return {
             name: _table_shape(conn, name)
             for name in (

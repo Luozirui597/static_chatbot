@@ -535,7 +535,42 @@ class TeachingTurn:
     intent: Intent | None = field(default=None, init=False)
     verified_format: str | None = field(default=None, init=False)
     reviewed_scope: tuple[str, str] | None = field(default=None, init=False)
+    proof_enabled: bool = False
+    verified_lesson: str = field(default="", init=False)
+    limit: teaching_rules.ApplicationLimit | None = field(default=None, init=False)
+    candidate_family: str = field(default="", init=False)
+    reviewed_proof: tuple | None = field(default=None, init=False)
+
+    prohibit_inference: bool = False
+    prohibit_questions: bool = False
+    unified_proof: bool = False
+    bound_entities: tuple[str, ...] = field(default=(), init=False)
+    guard_reason: str = field(default="", init=False)
+    proof_family: str = field(default="", init=False)
+    literal_operation: bool = field(default=False, init=False)
+    conclusion: tuple[str, list[str]] | None = field(default=None, init=False)
+    # Internal binding for an independently located and verified direct report.
+    # Never populated from the action JSON or carried to another turn.
+    # Verified only for this answer. Never an intent, memory row or write request.
+    display_sources: tuple[str, ...] = field(default=(), init=False)
+    pending_teaching: object | None = field(default=None, init=False)
+    verified_declaration: bool = field(default=False, init=False)
+    reviewed_parts: tuple[str, tuple[str, ...]] | None = field(default=None, init=False)
+    checked_candidate: object | None = field(default=None, init=False)
+    verified_intervals: frozenset[int] = field(default_factory=frozenset, init=False)
+    local_evidence: tuple[str, str] | None = field(default=None, init=False)
+    recall_trace: dict | None = field(default=None, init=False)
+
+    def _reject_report(self, reason: str) -> str:
+        if self.recall_trace is not None:
+            self.recall_trace["reason"] = reason
+        return self.hold
     question: Question | None = field(default=None, init=False)
+
+    def application_limit(self):
+        if self.limit is None:
+            self.limit = teaching_rules.application_limit(self.current, self.verified_lesson)
+        return self.limit
 
     @property
     def request(self) -> str:
@@ -549,7 +584,7 @@ class TeachingTurn:
 
     @property
     def no_ask(self) -> bool:
-        return bool((self.intent and (self.intent.no_ask or self.intent.update == "refuse"))
+        return bool(self.prohibit_questions or (self.intent and (self.intent.no_ask or self.intent.update == "refuse"))
                     or _forbids_question(self.current))
 
     def _evidence(self, *, confirmations: bool = False) -> list[str]:
@@ -570,12 +605,20 @@ class TeachingTurn:
             turns.append((len(self.history) + 1, self.intent))
         return turns
 
-    def _retired(self, text: str, sources: list[str]) -> bool:
+    def _retired(self, text: str, sources: list[str], *,
+                 intervals: frozenset[int] = frozenset()) -> bool:
         """Scope replacement checks to the actual teacher span, including same-turn updates."""
         turns = self._updates()
         for i, change in reversed(turns):
             old = change.retired
             if not old or not _mentions(text, old):
+                continue
+            # A retired point can be an endpoint of an explicitly verified
+            # current interval. Never re-authorize it on its own or elsewhere.
+            value = change.replacement
+            if (i in intervals and change.update == "correct" and value and value != old
+                    and value in sources and text.count(value) == 1
+                    and not _mentions(text.replace(value, " "), old)):
                 continue
             if change.scope and not any(_mentions(q, change.scope) for q in [self.request, *sources]):
                 continue
@@ -632,6 +675,13 @@ class TeachingTurn:
         self.question = None
         self.intent = None
         self.verified_format = None
+        self.bound_entities = ()
+        self.proof_family = ""
+        self.literal_operation = False
+        self.conclusion = None
+        self.reviewed_proof = None
+        self.limit = None
+        self.candidate_family = self.guard_reason = ""
         reply = self._render(raw)
         if _INTERNAL.search(reply):
             self.question = None
@@ -668,6 +718,7 @@ class TeachingTurn:
                     return self.hold
                 return self.ack
             if action in ("infer", "apply", "gap") and not self.intent.covers_inference(self.current):
+                self.guard_reason = "request_coverage"
                 return self.hold
             if action in ("gap", "infer") and (
                 self.intent.kind != "relation" or self.intent.evidence != "rule"
@@ -710,23 +761,35 @@ class TeachingTurn:
         if not self.requested:
             return self.ack
         if self.strategy not in ("a", "ab"):
+            self.guard_reason = "strategy"
             return self.hold
-        if (self.intent and self.intent.no_infer) or _FORBID_INFER.search(self.current):
+        if self.prohibit_inference or (self.intent and self.intent.no_infer) or _FORBID_INFER.search(self.current):
+            self.guard_reason = "prohibited"
             return self.hold
         # Resolve only the teacher's answer, in chronological order. Neither
         # the assistant's question nor a bare unbound yes/no is evidence.
         if self.dialogue.answers:
             statements = self._evidence(confirmations=True)
+        if self.unified_proof and not self.application_limit().allowed:
+            self.guard_reason = "operation_limit"
+            return self.hold
         if action == "apply":
             if not self.intent or self.intent.purpose == "restriction":
                 return self.hold
+            if self.proof_enabled and data.get("family") in ("R2", "R3", "R4", "R5"):
+                self.literal_operation = data["family"] == "R5"
+                if data.get("facts") and not data.get("ask"):
+                    self.proof_family = data["family"]
             return self._apply(data, statements)
+        if self.proof_enabled and action == "infer":
+            self.proof_family = "R1"
         return self._relation(data, statements)
 
     def _apply(self, data: dict, statements: list[str]) -> str:
         # An update can retire a whole statement even when its old value is
         # embedded inside it. Do not turn a missing or stale proof into a gap.
-        proof = teaching_rules.prove(data, self.request, statements)
+        limit = self.application_limit() if self.unified_proof else None
+        proof = teaching_rules.prove(data, self.request, statements, limit=limit)
         if (not proof and data.get("family") == "R5" and data.get("facts")
                 and isinstance(data.get("rule"), str)):
             # A citation may include the entire introductory sentence, or
@@ -748,7 +811,7 @@ class TeachingTurn:
                             teaching_rules._SCOPE.sub("", part) == teaching_rules._SCOPE.sub("", quote)):
                         matches.add(part)
             if len(matches) == 1:
-                proof = teaching_rules.prove(dict(data, rule=matches.pop()), self.request, statements)
+                proof = teaching_rules.prove(dict(data, rule=matches.pop()), self.request, statements, limit=limit)
         if not proof:
             return self.hold
         sources = list(proof.sources)
@@ -779,6 +842,7 @@ class TeachingTurn:
             return result
         if self.language == "zh" and re.fullmatch(r"[a-z]+", result):
             result = f"“{result}”"
+        self.candidate_family = data["family"]
         return self._conclusion(result, sources)
 
     def _answered_question(self) -> str | None:
@@ -913,6 +977,33 @@ class TeachingTurn:
     def _recall(
         self, data: dict, text: str, sources: list[str], statements: list[str], fmt: ListFormat | None
     ) -> str:
+        # Scoped evidence only reaches this point after the original whole-history
+        # citation, strategy, retirement, conflict and numeric checks in _report.
+        if self.checked_candidate is not None:
+            if (fmt or self.reviewed_parts or self.local_evidence
+                    or not self.checked_candidate.matches(text, data, sources)):
+                return self._reject_report("candidate_binding")
+            self.verified_format = "checked_report"
+            return text
+        if self.reviewed_parts:
+            answer, supports = self.reviewed_parts
+            if (fmt or text != answer or tuple(data.get("sources", ())) != supports
+                    or sources != [s for support in supports for s in _statements(support)]):
+                return self._reject_report("invalid_binding")
+            self.verified_format = "value"
+            return answer
+        if self.local_evidence:
+            scope, answer = self.local_evidence
+            claim = (fmt.items[0] if fmt else text).strip().rstrip("。.,，;；")
+            if (claim != answer or (fmt and len(fmt.items) != 1)
+                    or not any(scope in s and any(q in s and answer in q
+                               and (scope in q or q in scope) for q in sources) for s in statements)
+                    or not _direct_source(answer, [scope], [scope])):
+                return self._reject_report("local_citation")
+            if data.get("cite") is True:
+                return self.say(f'You taught me: “{scope}”', f'你教过我：“{scope}”')
+            self.verified_format = "value"
+            return fmt.render() if fmt else text
         # A list is rendered solely from cited items. Never append model commentary.
         if fmt:
             # A reorder instruction may be cited alone. Keep that citation,
@@ -920,13 +1011,13 @@ class TeachingTurn:
             if len(fmt.items) > 1 and any(not self._supported(i, sources, statements) for i in fmt.items):
                 changes = [v for _, v in self._updates() if v.update in ("correct", "reorder")]
                 if not all(any(q in v.teaching for v in changes) for q in sources):
-                    return self.hold
+                    return self._reject_report("list_order")
                 recovered = self._recover_source({}, fmt, statements)
                 if not recovered or _superseded(text, recovered, statements):
-                    return self.hold
+                    return self._reject_report("list_recovery")
                 sources = sources + recovered
             if any(not self._supported(item, sources, statements) for item in fmt.items):
-                return self.hold
+                return self._reject_report("list_support")
             self.verified_format = "list" if len(fmt.items) > 1 else "value"
             return fmt.render()
         claim = text.strip(" .。")
@@ -999,7 +1090,7 @@ class TeachingTurn:
         parts = _statements(text)
         if parts and all(_direct_source(part.strip(" .。"), sources, statements) for part in parts):
             return text
-        return self.hold
+        return self._reject_report("direct_support")
 
     def _report(self, data: dict, statements: list[str]) -> str:
         text = _student_text(_field(data, "text", 16000))
@@ -1007,9 +1098,9 @@ class TeachingTurn:
         if self.intent and "format" in data:
             fmt = ListFormat.parse(data["format"])
             if not fmt or self.intent.kind != "recall":
-                return self.hold
+                return self._reject_report("format")
             text = fmt.render()
-        elif self.intent and self.intent.kind == "recall" and "value" in data:
+        elif self.intent and (self.intent.kind == "recall" or self.checked_candidate) and "value" in data:
             text = _field(data, "value", 2000)
         sources = _quotes(data, "sources", statements, (*self.history, self.current))
         if not sources and self.intent:
@@ -1019,25 +1110,36 @@ class TeachingTurn:
         checked = re.sub(r"^(?:yes[.,: —-]*)?you (?:now )?teach me (?:directly )?that ", "",
                          text, flags=re.I)
         if sources and teaching_rules.indirect_report(self.request, text, sources, statements):
-            return self.hold
-        if not sources or not checked or _SOLICITS.search(checked) or _UNLICENSED.search(text):
-            return self.hold
-        if self._retired(text, sources):
-            return self.hold
+            return self._reject_report("indirect_report")
+        if not sources or not checked:
+            return self._reject_report("missing_sources_or_text")
+        if _SOLICITS.search(checked) and not (
+                ((self.verified_declaration and self.reviewed_parts and self.reviewed_parts[0] == text)
+                 or (self.checked_candidate and self.checked_candidate.lexical_only
+                     and self.checked_candidate.matches(text, data, sources)))
+                and self.intent
+                and self.intent.kind == "recall" and "value" in data
+                and all(m.start() > 0 and len(m[0]) == 1 and checked[m.start()-1].isalpha()
+                        for m in _SOLICITS.finditer(checked))):
+            return self._reject_report("solicitation_guard")
+        if _UNLICENSED.search(text):
+            return self._reject_report("inference_guard")
+        if self._retired(text, sources, intervals=self.verified_intervals):
+            return self._reject_report("retired")
         if self.intent and self.intent.kind == "relation" and any(
                 self._retired(q, sources) for q in sources):
-            return self.hold
+            return self._reject_report("retired_relation")
         if _superseded(text, sources, statements) and not (
             self.intent and self.intent.kind == "recall" and self._replacement(text.strip(" .。"), sources)
         ):
-            return self.hold
+            return self._reject_report("superseded")
         # "Yes" and "No" alone cannot substantiate arbitrary new claims.
         if all(polarity(q) is not None for q in sources):
-            return self.hold
+            return self._reject_report("polarity")
         # A direct report must not smuggle a new numerical result into a recap.
         values = r"\d+(?:\.\d+)?%?"
         if set(re.findall(values, _unmarked_list(text))) - set(re.findall(values, " ".join(sources))):
-            return self.hold
+            return self._reject_report("numbers")
         if not self.intent and not re.search(
             r"[?？]|\b(?:repeat|recall|give|summari[sz]e|report|state|show|list|tell|"
             r"explain|describe|what|why|which|how|who|where)\b"
@@ -1045,6 +1147,15 @@ class TeachingTurn:
             self.current, re.I,
         ):
             return self.ack
+        if (self.checked_candidate and self.intent and self.intent.kind == "relation"
+                and self.intent.evidence == "direct" and not self.intent.binary):
+            # Only the synchronous candidate reviewer can install this binding.
+            # Each reported relation still needs a direct statement of its own.
+            from backend.knowledge.routing import direct_parts
+            parts = self.checked_candidate.relations
+            if not parts or not direct_parts(*parts, statements, trace=self.recall_trace.get("relations")):
+                return self._reject_report("relation_support")
+            return self._recall(data, text, sources, statements, fmt)
         if self.intent and self.intent.kind == "recall":
             if not fmt and "value" not in data and not any(self._retired(q, sources) for q in sources):
                 if not data.get("cite"):
@@ -1359,9 +1470,11 @@ class TeachingTurn:
         if not first or not second:
             return self.hold
         exceptions = [s for s in statements if re.search(r"\bblocks? (?:this |the )?rule\b", s, re.I)]
+        self.candidate_family = "R1"
         return self._conclusion(ac, [first, second, rule, *exceptions, *conditions])
 
     def _conclusion(self, result: str, sources: list[str]) -> str:
+        self.conclusion = (result, sources)
         # Keep the research label, exact evidence and one conclusion.
         quotes = [self._citation(s) for s in dict.fromkeys(sources)]
         if self.language == "zh":

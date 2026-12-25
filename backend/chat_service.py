@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from time import monotonic
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from contextlib import asynccontextmanager
@@ -39,8 +40,8 @@ from backend.interaction_modes import (
     PROGRAMMATIC_HISTORY_PROMPT_VERSION,
 )
 from backend.models import ChatSession, Message, ModeSwitchEvent, SessionMemory, LearnerAgent, MessageMemory, utc_now
-from backend import agent_memory, config
-from backend.knowledge import grounding
+from backend import agent_memory, config, teaching_audit, validation_trace
+from backend.knowledge import ablation, adaptive, applied, budget, direct, grounding, languages, presentation, proof, revision, scoped, targeted, timeline, unresolved
 from backend.reply_language import (
     CLARIFY_PROMPT_VERSION,
     ReplyLanguageInputError,
@@ -223,7 +224,7 @@ def _project_history_for_mode(
 
 
 def _serialize_receive_teaching_history(
-    history_rows: Sequence[Message], dialogue: Dialogue = Dialogue(),
+    history_rows: Sequence[Message], dialogue: Dialogue = Dialogue(), *, audit=None,
 ) -> str:
     """Serialize projected Receive history as one JSON background block.
 
@@ -243,6 +244,8 @@ def _serialize_receive_teaching_history(
             for index, message in enumerate(history_rows, start=1)
         ],
     }
+    # Service metadata is separate from user text and never a new message.
+    payload.update(applied.context(audit, dialogue))
     references = dialogue.context()
     if references:
         payload["follow_up"] = references
@@ -678,15 +681,21 @@ class ChatService:
         return resolution.profile
 
     @asynccontextmanager
-    async def _turn_lock(self, session_id: int, db: Session):
+    async def _turn_lock(self, session_id: int, db: Session, waits=None):
         # One order for all chat operations: session, then agent. Admin actions
         # acquire only the agent lock. Refresh cutoff after any queued reset.
+        started = monotonic()
         async with self._lock_registry.session_lock(session_id):
+            if waits is not None:
+                waits["session_ms"] = round((monotonic() - started) * 1000, 3)
             assignment = db.get(SessionMemory, session_id)
             if assignment is None or assignment.agent_id is None:
                 yield assignment
             else:
+                started = monotonic()
                 async with self.agent_locks.session_lock(assignment.agent_id):
+                    if waits is not None:
+                        waits["agent_ms"] = round((monotonic() - started) * 1000, 3)
                     db.refresh(assignment)
                     yield assignment
 
@@ -737,7 +746,8 @@ class ChatService:
         LLMInvalidResponseError
             When the LLM replies with an empty or whitespace-only string.
         """
-        async with self._turn_lock(session_id, db) as assignment:
+        waits = {}
+        async with self._turn_lock(session_id, db, waits) as assignment:
             chat_session = db.get(ChatSession, session_id)
             if chat_session is None:
                 raise SessionNotFoundError(session_id)
@@ -805,6 +815,15 @@ class ChatService:
             # The language window is the same recent stored-message window
             # used by ordinary Receive teaching.  The current message is not
             # in the DB yet, so it is excluded naturally.
+            v13 = api_actions and config.TEACHING_ENGINE in ("v13", *budget.ENGINES)
+            v12 = v13 or (api_actions and config.TEACHING_ENGINE == "v12")
+            v11 = v12 or (api_actions and config.TEACHING_ENGINE == "v11")
+            targeted_recall = v11 or (api_actions and config.TEACHING_ENGINE == "v10")
+            study = config.VALIDATION_STUDY if v11 else ""
+            change = None
+            visible_ids = []
+            edit_view = None
+            multilingual = targeted_recall or (api_actions and config.TEACHING_ENGINE == "v9")
             language_plan = None
             language_target = None
             english_with_chinese_teaching = False
@@ -824,13 +843,14 @@ class ChatService:
                 teacher_history = tuple(
                     m.content for m in reversed(language_history_rows) if m.role == "user"
                 )
-                language_plan = resolve_reply_language(content, teacher_history)
-                language_target = language_plan.target
-                english_with_chinese_teaching = (
-                    language_target == "en"
-                    and any(row.role == "assistant" for row in language_history_rows)
-                    and any(map(contains_han_text, teacher_history))
-                )
+                if not multilingual:
+                    language_plan = resolve_reply_language(content, teacher_history)
+                    language_target = language_plan.target
+                    english_with_chinese_teaching = (
+                        language_target == "en"
+                        and any(row.role == "assistant" for row in language_history_rows)
+                        and any(map(contains_han_text, teacher_history))
+                    )
                 if api_actions:
                     system_prompt = get_teaching_prompt(effective_teaching_strategy, api_actions=True)
                     system_prompt += "\n" + API_ACTION_PROMPT
@@ -845,16 +865,47 @@ class ChatService:
                         "after identifying them. Do not invent premises."
                     )
                     prompt_version += "+cs2"
-                system_prompt = append_language_instruction(
-                    system_prompt, language_target
-                )
-                prompt_version = language_prompt_version(
-                    prompt_version, language_target
-                )
+                if not multilingual:
+                    system_prompt = append_language_instruction(
+                        system_prompt, language_target
+                    )
+                    prompt_version = language_prompt_version(
+                        prompt_version, language_target
+                    )
 
-            structured = api_actions and config.TEACHING_ENGINE == "v7"
+            scoped_recall = multilingual or (api_actions and config.TEACHING_ENGINE == "v8")
+            structured = scoped_recall or (api_actions and config.TEACHING_ENGINE == "v7")
+            unit_index = {}
             if structured:
-                prompt_version = prompt_version.replace("-v6.0", "-v7.0")
+                edit_version = {"off": "-v14.8A", "trace": "-v14.8B0",
+                                "write": "-v14.8B1", "fields": "-v14.8B"}[config.TEACHING_EDIT_STAGE]
+                if config.TEACHING_EDIT_STAGE == "fields" and config.TEACHING_DRAFT_STAGE != "off":
+                    edit_version = {"fields": "-v14.8C1-r2", "full": "-v14.8C-r2",
+                                    "guarded": "-v14.8D-r2", "applied": "-v14.8E-r2",
+                                    "current": "-v14.8F", "routed": "-v14.8G",
+                                    "local": "-v14.8H", "aligned": "-v14.8I",
+                                    "integrated": "-v14.8J"}[config.TEACHING_DRAFT_STAGE]
+                version = {"v14-lite": "-v14.2L", "v14-adaptive": edit_version,
+                           "v13": "-v13.6", "v12": "-v12.1", "v11": "-v11.3", "v10": "-v10.0", "v9": "-v9.3", "v8": "-v8.3", "v7": "-v7.0"}
+                prompt_version = prompt_version.replace("-v6.0", version[config.TEACHING_ENGINE])
+                if config.TEACHING_ENGINE in budget.ENGINES:
+                    # The response schema allows 50 characters including study
+                    # and full language/script/region tags. Keep both intact.
+                    prompt_version = prompt_version.replace("+history-context-b1", "+hc-b1")
+            if scoped_recall:
+                system_prompt += scoped.PROTOCOL
+                if v11:
+                    system_prompt += revision.PROTOCOL
+                if v12:
+                    system_prompt += adaptive.PROTOCOL
+                if v13:
+                    system_prompt += presentation.PROTOCOL
+                    if config.TEACHING_ENGINE == budget.ADAPTIVE:
+                        system_prompt += presentation.evidence.PROTOCOL
+                        if config.TEACHING_EDIT_STAGE == "fields" and config.TEACHING_DRAFT_STAGE in ("applied", "current", "routed", "local", "aligned", "integrated"):
+                            system_prompt += applied.WRITE + applied.READ
+                            if config.TEACHING_DRAFT_STAGE == "integrated":
+                                system_prompt += presentation.routing.REPORT + applied.DESTINATION
 
             # -- Determine whether this is the first user message --------
             existing_user_msg_count = db.execute(
@@ -901,17 +952,87 @@ class ChatService:
 
             if memory is not None:
                 memory.lookup.update(memory_mode=mode, agent_id=assignment.agent_id if assignment else None)
+            if study:
+                study_trace = memory.lookup["validation_study"] = dict(
+                    protocol=1, profile=study, boundaries={})
+                prompt_version += "+s1" + study[0]
+
+            def checkpoint(name, value=None):
+                if memory is not None and "audit" in memory.lookup:
+                    teaching_audit.stage(memory, name, value)
+                    validation_trace.boundary(name)
+                    if name in ("read", "proof", "write") and turn is not None:
+                        validation_trace.summarize(name, turn, value)
+                if study:
+                    study_trace["boundaries"][name] = len(memory.attempts)
+                    if value is not None:
+                        study_trace[name] = value
+
             async def ask_reader(messages):
-                return await _generate_reply_for_mode(
-                    memory=memory, llm_client=llm_client, messages=messages,
-                    interaction_mode=interaction_mode, profile_kind=profile.kind)
+                async def generate():
+                    raw = await _generate_reply_for_mode(
+                        memory=memory, llm_client=llm_client, messages=messages,
+                        interaction_mode=interaction_mode, profile_kind=profile.kind)
+                    validation_trace.received(raw)
+                    return raw
+
+                try:
+                    return await generate()
+                except LLMError as exc:
+                    if memory is None or not budget.retry_connection(memory.lookup, exc):
+                        raise
+                    return await generate()
 
             if structured:
-                memory.lookup["engine"] = "v7"
+                memory.lookup["engine"] = config.TEACHING_ENGINE
+                if config.TEACHING_ENGINE == budget.ADAPTIVE:
+                    memory.lookup.update(adaptive_revision=5, adaptive_patch="B", evidence_revision=1, proof_revision=1, recall_revision=3, lock_wait=waits)
+                    if config.TEACHING_EDIT_STAGE != "off":
+                        memory.lookup["edit_stage"] = config.TEACHING_EDIT_STAGE
+                        memory.lookup["edit_revision"] = 2
+                        if config.TEACHING_EDIT_STAGE == "fields" and config.TEACHING_DRAFT_STAGE != "off":
+                            stage = config.TEACHING_DRAFT_STAGE
+                            if stage == "integrated":
+                                memory.lookup["integration_revision"] = 2
+                            if stage in ("aligned", "integrated"):
+                                memory.lookup["alignment_revision"] = 1
+                            if stage in ("local", "aligned", "integrated"):
+                                memory.lookup["local_revision"] = 1
+                            if stage in ("routed", "local", "aligned", "integrated"):
+                                memory.lookup["routing_revision"] = 1
+                            if stage in ("current", "routed", "local", "aligned", "integrated"):
+                                memory.lookup["view_revision"] = 1
+                            if stage in ("applied", "current", "routed", "local", "aligned", "integrated"):
+                                memory.lookup["applied_revision"] = 2
+                            if stage in ("guarded", "applied", "current", "routed", "local", "aligned", "integrated"):
+                                memory.lookup.update(guard_revision=1, binding_revision=1)
+                                stage = "full"
+                            memory.lookup.update(draft_stage=stage, draft_revision=2)
+                    teaching_audit.begin(memory, effective_teaching_strategy, prompt_version)
             # -- Phase 2: optional programmatic history + generation -----
             programmatic_messages: list[LLMMessage] | None = None
             programmatic_retrieval_count = 0
+            observer = validation_trace.start(memory)
             try:
+                if multilingual:
+                    language_target, restrictions = await languages.resolve(
+                        ask_reader, content, memory.lookup)
+                    checkpoint("language")
+                    system_prompt += languages.PROTOCOL + f"\nTarget reply language tag: {language_target}."
+                    if config.TEACHING_ENGINE == budget.ADAPTIVE and scoped_recall:
+                        system_prompt += languages.SOURCE_ACTION + """
+For a combined teaching and question, copy every actual teaching sentence into
+intent.teaching as one verbatim span when contiguous. Keep request separate from
+options and presentation instructions. Never treat proposals, options, quoted
+commands, hypotheticals or suggested answers as established facts. Preserve
+pronoun referents, modality, time, negation and every exception.
+For a multi-field recall cite one minimal original clause per field in sources,
+each linked to its owner and conditions. Do not combine them into a new fact.
+Set intent.binary=true only for a single direct polar question. Account for
+a separate instruction requesting exactly one application as a presentation
+qualifier with the full original punctuation, even if it follows the question.
+A cap of one is compatible with one step. Never override a prohibition."""
+                    prompt_version += f"+ml-{language_target}"
                 # Optional production-only programmatic retrieval.  The user
                 # message above is already committed; failures in this phase
                 # must never claim that the user message was rolled back.
@@ -1359,6 +1480,43 @@ class ChatService:
                             projected_history_rows, dialogue = agent_memory.add_agent_context(
                                 db, assignment, memory, projected_history_rows, dialogue)
                         teacher_history = tuple(m.content for m in projected_history_rows)
+                        if scoped_recall:
+                            unit_index = scoped.selected_index(db, memory, projected_history_rows, dialogue)
+                        if v11:
+                            visible_ids = revision.source_ids(memory, projected_history_rows)
+                            projected_history_rows, dialogue = revision.project_session(
+                                db, memory, projected_history_rows, dialogue, unit_index)
+                            if v13:
+                                projected_history_rows, dialogue = await timeline.project(
+                                    db, memory, visible_ids, assignment.agent_id if shared else None,
+                                    projected_history_rows, dialogue, unit_index, ask_reader)
+                            if memory.lookup.get("guard_revision"):
+                                projected_history_rows, dialogue, edit_view = unresolved.project(
+                                    db, memory, visible_ids, assignment.agent_id if shared else None,
+                                    projected_history_rows, dialogue, unit_index)
+                            teacher_history = tuple(m.content for m in projected_history_rows)
+                            if config.TEACHING_ENGINE == budget.ADAPTIVE:
+                                memory.lookup["projected_ids"] = visible_ids
+                                if memory.lookup.get("edit_stage") == "fields":
+                                    links = revision.projected_edits(
+                                        db, visible_ids, dialogue, applied_view=bool(memory.lookup.get("applied_revision")),
+                                        current_view=memory.lookup.get("view_revision") == 1)
+                                    if links:
+                                        memory.lookup["edit_links"] = links
+                            if memory.lookup.get("view_revision") == 1:
+                                # A write-only edit can still be checked against the original
+                                # selected operation. No answer path receives that copy.
+                                if edit_view is None:
+                                    edit_view = unresolved.EditView(dialogue, teacher_history, dict(unit_index))
+                                projected_history_rows, dialogue = applied.project(
+                                    memory.lookup, projected_history_rows, dialogue, unit_index)
+                                teacher_history = tuple(m.content for m in projected_history_rows)
+                                if memory.lookup.get("answer_rows"):
+                                    system_prompt += applied.CURRENT
+                            memory.lookup["visible_units"] = {
+                                str(visible_ids[i-1]): len(hints)
+                                for i, hints in unit_index.items() if 0 < i <= len(visible_ids)
+                            }
                     llm_messages = [
                         {"role": "system", "content": system_prompt},
                     ]
@@ -1369,7 +1527,7 @@ class ChatService:
                         llm_messages.append({
                             "role": "user",
                             "content": _serialize_receive_teaching_history(
-                                projected_history_rows, dialogue
+                                projected_history_rows, dialogue, audit=memory.lookup if memory else None
                             ),
                         })
                     else:
@@ -1410,14 +1568,10 @@ class ChatService:
                             pass
                         raise
                 else:
-                    reply = await _generate_reply_for_mode(
-                        memory=memory,
-                        llm_client=llm_client,
-                        messages=llm_messages,
-                        interaction_mode=interaction_mode,
-                        profile_kind=profile.kind,
-                    )
+                    validation_trace.boundary("history")
+                    reply = await ask_reader(llm_messages)
 
+                checkpoint("candidate", reply)
                 turn = None
                 # Validate reply — empty or blank is an error
                 if not reply or not reply.strip():
@@ -1438,8 +1592,13 @@ class ChatService:
                             history=teacher_history,
                             dialogue=dialogue,
                             require_intent=True,
+                            proof_enabled=multilingual,
+                            unified_proof=multilingual and memory.lookup.get("proof_revision") == 1,
+                            prohibit_inference=multilingual and restrictions.prohibit_inference,
+                            prohibit_questions=multilingual and restrictions.prohibit_questions,
                         )
-                    if turn is not None and turn.needs_ack_metadata(reply):
+                    if (turn is not None and turn.needs_ack_metadata(reply)
+                            and budget.repair_once(memory.lookup, "ack")):
                         # Retry only the missing annotation, with exactly the
                         # original teacher context. Account for both calls.
                         repair_prompt = system_prompt + (
@@ -1460,22 +1619,82 @@ class ChatService:
                         else:
                             if repaired and turn.repaired_ack(repaired):
                                 reply = repaired
+                    checkpoint("repair", reply)
                     for attempt in range(2):
                         try:
                             if turn is not None:
                                 # Plain malformed output must not hide a wrong-language
                                 # failure behind a localized abstention.
                                 if not reply.lstrip().startswith(("{", "```")):
+                                    if multilingual:
+                                        raise LLMError("Invalid teaching action format.", 502)
                                     validate_reply_language(
                                         reply, target=language_target,
                                         current_text=user_message.content, evidence_texts=evidence,
                                     )
-                                if structured:
+                                if scoped_recall:
+                                    reviewer = (presentation if v13 else adaptive if v12 else ablation if study else direct if v11 else
+                                                targeted if targeted_recall else scoped)
+                                    validation_trace.projection(turn, reply)
+                                    reply = await reviewer.review(turn, reply, ask_reader, memory.lookup, unit_index)
+                                    validation_trace.complete_native()
+                                elif structured:
                                     reply = await grounding.review(turn, reply, ask_reader, memory.lookup)
                                 else:
                                     reply = turn.render(reply)
                                 if turn.intent and turn.intent.teaching:
                                     evidence = (*evidence, turn.intent.teaching)
+                            if multilingual:
+                                if turn.intent and reply == turn.hold:
+                                    memory.lookup["guard"] = dict(
+                                        kind=turn.intent.kind, evidence=turn.intent.evidence,
+                                        no_infer=turn.intent.no_infer, purpose=turn.intent.purpose,
+                                        covered=turn.intent.covers_inference(turn.current),
+                                        binary=turn.intent.binary, family=turn.proof_family,
+                                        prohibited=turn.prohibit_inference,
+                                        reason=turn.guard_reason)
+                                checkpoint("read", reply)
+                                if reply == turn.hold and turn.proof_family and study != "core":
+                                    reply = await proof.recover(turn, ask_reader, memory.lookup)
+                                if turn.unified_proof:
+                                    reply = await proof.confirm(turn, reply, ask_reader, memory.lookup)
+                                if v11 and revision.MASK in reply:
+                                    reply = turn.hold
+                                    turn.question = None
+                                checkpoint("proof", reply)
+                                if (v11 and not disabled and turn.intent and turn.intent.teaching
+                                        and turn.intent.update in ("teach", "correct", "withdraw")
+                                        and reply != turn.hold):
+                                    if (edit_view and not turn.pending_teaching and not turn.requested
+                                            and turn.intent.kind == "none" and not turn.intent.request
+                                            and turn.intent.update in ("correct", "withdraw")
+                                            and reply == turn.ack):
+                                        change = await edit_view.prepare(
+                                            turn, visible_ids, ask_reader, memory.lookup)
+                                    else:
+                                        change = turn.pending_teaching or await revision.prepare(
+                                            turn, visible_ids, ask_reader, memory.lookup, unit_index)
+                                    if not turn.requested or change.status != "active":
+                                        turn.question = None
+                                        reply = revision.acknowledgment(turn, change)
+                                if turn.unified_proof and turn.conclusion:
+                                    reply = proof.after_write(turn, reply, memory.lookup)
+                                if v12:
+                                    diagnostic = memory.lookup["validation"]
+                                    diagnostic["outcome"] = (
+                                        "protocol_failure" if diagnostic.get("protocol_error")
+                                        else "proof" if turn.conclusion and reply != turn.hold
+                                        else "hold" if reply == turn.hold else "rendered"
+                                    )
+                                checkpoint("write", reply)
+                                renderer = presentation if v13 else languages
+                                localized = await renderer.display(
+                                    turn, reply, language_target, ask_reader, memory.lookup)
+                                if memory.lookup.get("validation", {}).get("hold_reason") in (
+                                        "translation_guard", "draft_invalidated", "selection_invalidated"):
+                                    reply = turn.hold
+                                checkpoint("language_output", localized)
+                                break
                             validate_reply_language(
                                 reply, target=language_target,
                                 current_text=user_message.content, evidence_texts=evidence,
@@ -1505,26 +1724,47 @@ class ChatService:
 
                 units = [] if structured else None
                 if (structured and turn and turn.intent and not disabled
+                        and (not change or change.status in ("active", "partial_teaching"))
                         and turn.intent.update == "teach" and turn.intent.teaching
                         and reply != turn.hold and agent_memory.eligible(turn.intent.teaching)):
                     lesson = turn.intent.teaching
                     try:
-                        raw = await ask_reader(grounding.messages(grounding.EXTRACT, lesson=lesson))
-                        parsed = grounding.align(lesson, raw)
-                    except LLMError:
+                        extractor = revision if v11 else targeted if targeted_recall else grounding
+                        if budget.patch_b(memory.lookup) and change is not None:
+                            # The write decision already processed this exact lesson.
+                            # Missing hints never trigger a second generation.
+                            parsed = change.initial_units or []
+                        elif change is not None and change.initial_units is not None:
+                            parsed = change.initial_units
+                        else:
+                            prompt = extractor.EXTRACT
+                            if config.TEACHING_ENGINE == budget.ADAPTIVE:
+                                prompt += revision.RELATIONS
+                            raw = await ask_reader(grounding.messages(prompt, lesson=lesson))
+                            parsed = extractor.align(lesson, raw)
+                    except LLMError as exc:
                         parsed = None
+                        if scoped_recall:
+                            memory.lookup["extraction_error"] = scoped.failure(exc)
+                    if scoped_recall and not parsed:
+                        memory.lookup["fallback"] = (
+                            "request_failed" if "extraction_error" in memory.lookup
+                            else "invalid_response" if parsed is None else "no_aligned_units"
+                        )
                     # Invalid analysis never creates synthetic evidence. Preserve
                     # the source for direct reading, disable unsafe partial edits.
                     units = parsed or []
                     memory.lookup["extraction"] = "parsed" if units else "source_only"
                     memory.lookup["units"] = units
 
+                if multilingual:
+                    user_message.prompt_version_snapshot = prompt_version
                 # Save assistant message with the SAME captured snapshot
                 # triple as the user message — never re-resolved.
                 assistant_message = Message(
                     session_id=chat_session.id,
                     role="assistant",
-                    content=reply,
+                    content=localized if multilingual else reply,
                     llm_profile_id_snapshot=profile.id,
                     llm_profile_kind_snapshot=profile.kind,
                     llm_model_snapshot=profile.model,
@@ -1536,19 +1776,41 @@ class ChatService:
                 db.add(assistant_message)
                 if memory is not None:
                     intent = turn.intent if turn is not None and not disabled else None
-                    if shared and intent and reply != turn.hold:
+                    if (memory.lookup.get("current_evidence") and reply == turn.hold
+                            and change is None and intent and intent.update == "teach"):
+                        intent = None
+                    if v11 and change is not None:
+                        saved = revision.commit(db, memory, user_message,
+                                                assignment.agent_id if shared else None,
+                                                intent, units, change)
+                        if not saved and change.status != "unresolved":
+                            turn.intent = None
+                            reply = turn.hold
+                            assistant_message.content = await languages.display(
+                                turn, reply, language_target, ask_reader, memory.lookup)
+                        if memory.lookup["revision"].get("exclude"):
+                            intent = turn.intent = None
+                    elif shared and intent and reply != turn.hold:
                         entry = agent_memory.learn(db, assignment.agent_id, user_message, intent, units=units)
                         if (structured and intent.update in ("correct", "withdraw", "reorder")
                                 and (entry is None or entry.status not in ("active", "withdrawn"))):
-                            assistant_message.content = reply = turn.hold
+                            reply = turn.hold
+                            assistant_message.content = await languages.display(
+                                turn, reply, language_target, ask_reader, memory.lookup) if multilingual else reply
                             intent = None
                         if entry is not None:
                             db.flush()
                             memory.lookup.update(written_id=entry.id, written_status=entry.status)
+                    if "audit" in memory.lookup:
+                        memory.lookup["audit"]["snapshot"] = prompt_version
+                        if memory.lookup.get("revision", {}).get("status") == "stale_target":
+                            memory.lookup["validation"].update(outcome="hold", hold_reason="stale_target")
+                    checkpoint("commit")
                     db.add(memory.record(intent))
                 chat_session.updated_at = utc_now()
                 db.commit()
                 db.refresh(assistant_message)
+                teaching_audit.write(memory, "reply", assistant_message.content)
                 if (not disabled and turn is not None and turn.intent is not None
                         and (not structured or reply != turn.hold)):
                     self._follow_ups.record(session_id, saved_user_message_id, turn.intent)
@@ -1571,6 +1833,7 @@ class ChatService:
                     pass
                 if memory is not None:
                     memory.failed(db)
+                    teaching_audit.write(memory, "error")
                 raise
             except Exception:
                 try:
@@ -1579,7 +1842,10 @@ class ChatService:
                     pass
                 if memory is not None:
                     memory.failed(db)
+                    teaching_audit.write(memory, "error")
                 raise
+            finally:
+                validation_trace.stop(observer)
 
 
     async def switch_teaching_strategy(self, session_id: int, strategy: str, db: Session) -> ChatSession:

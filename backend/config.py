@@ -1,5 +1,6 @@
 """Application configuration loaded from environment variables."""
 
+import math
 import os
 
 from dotenv import load_dotenv
@@ -84,6 +85,11 @@ def _positive_float_env(name: str, default: float) -> float:
     return value
 
 
+# Inactivity between response chunks, independent of connection setup.
+LLM_READ_TIMEOUT_SECONDS = _positive_float_env("LLM_READ_TIMEOUT_SECONDS", 600.0)
+if not math.isfinite(LLM_READ_TIMEOUT_SECONDS):
+    raise ValueError("LLM_READ_TIMEOUT_SECONDS must be finite")
+
 GENERAL_HISTORY_DECISION_TIMEOUT_SECONDS = _positive_float_env(
     "GENERAL_HISTORY_DECISION_TIMEOUT_SECONDS", 3.0
 )
@@ -109,7 +115,25 @@ def locked_learner_id() -> int | None:
     return 1 if MEMORY_MODE == "agent" and not MEMORY_ADMIN_ENABLED else None
 
 
-# V7 is opt-in until paired evaluation is complete. Never silently switch a study.
-TEACHING_ENGINE = os.getenv("TEACHING_ENGINE", "v6").strip().lower()
-if TEACHING_ENGINE not in ("v6", "v7"):
-    raise ValueError("TEACHING_ENGINE must be v6 or v7")
+# Pin an earlier engine explicitly when reproducing a legacy study.
+# Frozen per process. Changing revisions requires a separate research database.
+TEACHING_EDIT_STAGE = os.getenv("TEACHING_EDIT_STAGE", "fields").strip().lower()
+if TEACHING_EDIT_STAGE not in ("off", "trace", "write", "fields"):
+    raise ValueError("TEACHING_EDIT_STAGE must be off, trace, write or fields")
+
+# The candidate path depends on verified correction metadata.
+TEACHING_DRAFT_STAGE = os.getenv("TEACHING_DRAFT_STAGE", "off").strip().lower()
+if TEACHING_DRAFT_STAGE not in ("off", "fields", "full", "guarded", "applied", "current", "routed", "local", "aligned", "integrated"):
+    raise ValueError("TEACHING_DRAFT_STAGE must be off, fields, full, guarded, applied, current, routed, local, aligned or integrated")
+
+TEACHING_ENGINE = os.getenv("TEACHING_ENGINE", "v14-adaptive").strip().lower()
+if TEACHING_ENGINE not in ("v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14-lite", "v14-adaptive"):
+    raise ValueError("TEACHING_ENGINE must be v6, v7, v8, v9, v10, v11, v12, v13, v14-lite or v14-adaptive")
+
+# Explicit study only: candidate action JSON is retained in the study DB.
+VALIDATION_STUDY = os.getenv("TEACHING_VALIDATION_STUDY", "").strip().lower()
+if VALIDATION_STUDY and VALIDATION_STUDY not in {
+    "v11": {"full", "lean", "core"}, "v12": {"adaptive"}, "v13": {"adaptive"},
+    "v14-lite": {"adaptive"}, "v14-adaptive": {"adaptive"},
+}.get(TEACHING_ENGINE, set()):
+    raise ValueError("Choose full/lean/core with v11 or adaptive with v12/v13/v14")

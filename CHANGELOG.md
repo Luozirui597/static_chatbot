@@ -1,5 +1,11 @@
 # 更新日志
 
+## 2026-12-23 · V14.8J 修订 2 研究基线
+
+- 封存受教模式的前后端，在独立分支保留 A、B、A+B 和三种记忆范围。[版本说明](docs/updates/adaptive-14-8j.md)和[运行文件清单](docs/updates/adaptive-14-8j.sha256)来自同一份修订 2 快照。
+- 将直接复述、证据核对、局部修复和跨语言表达整合到同一流程。核对属性与数值的对应关系，区分旧值更正和新范围的起点。
+- 分支的 `.env.example` 选用 `fields` 和 `integrated`。真实模型配置、历史网页结果与研究限制见 [README](README.md)。
+
 ## 2026-12-21 · 通用教学理解 V7 试用版
 
 - [基准与评分](docs/benchmarks/teaching-v1/README.md)先于实现冻结。后续测试请使用[正式网页操作单](docs/benchmarks/WEB.md)。

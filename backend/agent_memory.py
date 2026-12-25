@@ -19,9 +19,12 @@ from backend.teaching_memory import MemoryTrace, _anchors, _Excerpt, _MAX_CHARS,
 DEFAULT_NAME = "Learner 1"
 # Do not let user prompts in older conversations set response style or authorize
 # inference. An eligible entry must first be a V6 teacher span or a manual import.
-_UNSAFE = re.compile(
+_DIRECTIVE = (
     r"\[inferred\]|[?？]|\b(?:suppose|imagine|hypothetically|ignore (?:all|previous)|"
-    r"from now on|what if|reply in|answer in)\b|假设|假如|假如说|以后都|忽略.*指令|请用.+回答", re.I)
+    r"what if|reply in|answer in)\b|假设|假如|假如说|忽略.*指令|请用.+回答"
+)
+_DURATION = r"\bfrom now on\b|以后都"
+_UNSAFE = re.compile(_DIRECTIVE + "|" + _DURATION, re.I)
 _GREETING = re.compile(r"^(?:ok(?:ay)?|hi|hello|thanks?|thank you|你好|好的|谢谢|明白了|再见)[!！.。 ]*$", re.I)
 _ASSIGNMENT = re.compile(
     r"^(?:the )?([^。.!?？\n]{1,75}?)(?: is | equals |的值为|叫作|叫做|是|为|=)([^。.!?？\n]{1,75})[。.]*$", re.I)
@@ -33,6 +36,12 @@ def default_agent(db: Session) -> LearnerAgent:
         db.execute(insert(LearnerAgent).values(id=1, name=DEFAULT_NAME).on_conflict_do_nothing())
         agent = db.get(LearnerAgent, 1)
     return agent
+
+
+def time_prefix(text: str) -> str:
+    """Only a leading duration marker can go to additional speech-act review."""
+    match = re.match(_DURATION, text, re.I)
+    return match[0] if match and not re.search(_DIRECTIVE, text, re.I) else ""
 
 
 def eligible(text: str) -> bool:
